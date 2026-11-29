@@ -516,6 +516,7 @@ it.each([
 function makeLocalCommandHarness(input: {
   readonly text: string;
   readonly manualContinuation?: boolean;
+  readonly usageLimitContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
   readonly nativeGoals?: boolean;
@@ -587,6 +588,9 @@ function makeLocalCommandHarness(input: {
   const messageId = MessageId.make("message-native-account-command");
   const run: OrchestrationV2ThreadProjection["runs"][number] = {
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
+    ...(input.usageLimitContinuation
+      ? { usageLimitContinuationOfRunId: RunId.make("limited-run") }
+      : {}),
     id: runId,
     threadId,
     ordinal: 2,
@@ -2227,6 +2231,41 @@ effectIt.effect("refuses unsupported resume instead of manufacturing a user prom
       ]),
     );
   }),
+);
+
+effectIt.effect(
+  "a usage-limit continuation calls native resumeTurn when the session supports it",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "",
+        usageLimitContinuation: true,
+        sideChat: { contextRun: "delivered", runtimeMode: "full-access", context: "" },
+      });
+      yield* harness.start;
+      expect(harness.settledRuns).toEqual([]);
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn.mock.calls[0]?.[0].resume).toBe(true);
+    }),
+);
+
+effectIt.effect(
+  "a usage-limit continuation falls back to RESUME_PROMPT when native resumeTurn is unavailable",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "",
+        usageLimitContinuation: true,
+        nativeResumeUnsupported: true,
+        sideChat: { contextRun: "delivered", runtimeMode: "full-access", context: "" },
+      });
+      yield* harness.start;
+      expect(harness.settledRuns).toEqual([]);
+      expect(harness.startTurn.mock.calls[0]?.[0].resume).toBe(false);
+      expect(harness.startTurn.mock.calls.map(([turn]) => turn.message.text)).toEqual([
+        "Continue where you left off.",
+      ]);
+    }),
 );
 
 effectIt.effect.each([

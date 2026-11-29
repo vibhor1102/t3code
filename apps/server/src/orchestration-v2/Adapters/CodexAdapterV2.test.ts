@@ -12215,6 +12215,252 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         ),
     );
+
+    it.effect("reactivates a usage-limited goal when resumed via resumeTurn", () =>
+      Effect.gen(function* () {
+        const transcript = makeCodexReplayTranscript({
+          scenario: "goal-usage-limit-resume",
+          entries: [
+            ...sessionStart,
+            {
+              type: "expect_outbound",
+              label: "turn/start",
+              frame: {
+                id: 3,
+                method: "turn/start",
+                params: {
+                  threadId: nativeThreadId,
+                  input: [],
+                  cwd: "/workspace",
+                  model: "gpt-5.4",
+                  approvalPolicy: "never",
+                  approvalsReviewer: "user",
+                  sandboxPolicy: { type: "dangerFullAccess" },
+                  summary: "auto",
+                  collaborationMode: {
+                    mode: "default",
+                    settings: { model: "gpt-5.4" },
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "turn/start",
+              frame: {
+                id: 3,
+                result: {
+                  turn: makeCodexReplayTurn({ id: "goal-resume-turn", status: "inProgress" }),
+                },
+              },
+            },
+            notification("turn started", "turn/started", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "goal-resume-turn", status: "inProgress" }),
+            }),
+            ...request(
+              4,
+              "thread/goal/set",
+              { threadId: nativeThreadId, status: "active" },
+              { goal: codexGoal("active", 100) },
+            ),
+            notification("goal active", "thread/goal/updated", {
+              threadId: nativeThreadId,
+              turnId: "goal-resume-turn",
+              goal: codexGoal("active", 100),
+            }),
+            notification("goal complete", "thread/goal/updated", {
+              threadId: nativeThreadId,
+              turnId: "goal-resume-turn",
+              goal: codexGoal("complete", 150),
+            }),
+            notification("turn done", "turn/completed", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "goal-resume-turn", status: "completed" }),
+            }),
+          ],
+        });
+        const harness = yield* makeCodexReplayHarness(transcript);
+        const providerThreadWithLimitedGoal: OrchestrationV2ProviderThread = {
+          ...harness.providerThread,
+          goal: {
+            objective,
+            status: "usage_limited",
+            tokensUsed: 100,
+            timeUsedSeconds: 10,
+          },
+        };
+        const { message: _message, ...resumeInput } = yield* goalTurnInput(
+          { threadId: harness.threadId, providerThread: providerThreadWithLimitedGoal },
+          "",
+        );
+        yield* harness.runtime.resumeTurn!({
+          ...resumeInput,
+          messageId: MessageId.make("goal-usage-limit-resume-msg"),
+        });
+        yield* harness.firstTerminal;
+
+        assert.deepEqual(providerGoals(harness.events), ["active", "complete"]);
+        assert.deepEqual(
+          harness.terminalEvents().map((event) => event.status),
+          ["completed"],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+
+    it.effect("reactivates an active goal paused by an orphan turn during resume", () =>
+      Effect.gen(function* () {
+        const transcript = makeCodexReplayTranscript({
+          scenario: "goal-orphan-pause-resume",
+          entries: [
+            ...sessionStart,
+            ...request(
+              3,
+              "thread/resume",
+              {
+                threadId: nativeThreadId,
+                excludeTurns: true,
+                config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+              },
+              { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
+            ),
+            notification("goal resumed", "thread/goal/updated", {
+              threadId: nativeThreadId,
+              turnId: null,
+              goal: codexGoal("active", 10),
+            }),
+            notification("orphan continuation", "turn/started", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "orphan-goal-turn", status: "inProgress" }),
+            }),
+            ...request(
+              4,
+              "thread/goal/set",
+              { threadId: nativeThreadId, status: "paused" },
+              { goal: codexGoal("paused", 10) },
+            ),
+            ...request(
+              5,
+              "turn/interrupt",
+              { threadId: nativeThreadId, turnId: "orphan-goal-turn" },
+              {},
+            ),
+            notification("orphan interrupted", "turn/completed", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "orphan-goal-turn", status: "interrupted" }),
+            }),
+            ...request(
+              6,
+              "thread/name/set",
+              { threadId: nativeThreadId, name: "Codex continuation test" },
+              {},
+            ),
+            {
+              type: "expect_outbound",
+              label: "turn/start",
+              frame: {
+                id: 7,
+                method: "turn/start",
+                params: {
+                  threadId: nativeThreadId,
+                  input: [],
+                  cwd: "/workspace",
+                  model: "gpt-5.4",
+                  approvalPolicy: "never",
+                  approvalsReviewer: "user",
+                  sandboxPolicy: { type: "dangerFullAccess" },
+                  summary: "auto",
+                  collaborationMode: {
+                    mode: "default",
+                    settings: { model: "gpt-5.4" },
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "turn/start",
+              frame: {
+                id: 7,
+                result: {
+                  turn: makeCodexReplayTurn({ id: "resumed-goal-turn", status: "inProgress" }),
+                },
+              },
+            },
+            notification("turn started", "turn/started", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "resumed-goal-turn", status: "inProgress" }),
+            }),
+            ...request(
+              8,
+              "thread/goal/set",
+              { threadId: nativeThreadId, status: "active" },
+              { goal: codexGoal("active", 10) },
+            ),
+            notification("goal active", "thread/goal/updated", {
+              threadId: nativeThreadId,
+              turnId: "resumed-goal-turn",
+              goal: codexGoal("active", 10),
+            }),
+            notification("goal complete", "thread/goal/updated", {
+              threadId: nativeThreadId,
+              turnId: "resumed-goal-turn",
+              goal: codexGoal("complete", 50),
+            }),
+            notification("turn done", "turn/completed", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "resumed-goal-turn", status: "completed" }),
+            }),
+          ],
+        });
+        const interrupted = yield* Deferred.make<void>();
+        const harness = yield* makeCodexReplayHarness(
+          transcript,
+          () => Effect.void,
+          (method) =>
+            method === "turn/interrupt" ? Deferred.succeed(interrupted, undefined) : Effect.void,
+        );
+        yield* harness.runtime.resumeThread({
+          providerThread: harness.providerThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        yield* Deferred.await(interrupted);
+        yield* TestClock.adjust("1 millis");
+        const { message: _message, ...resumeInput } = yield* goalTurnInput(harness, "");
+        yield* harness.runtime.resumeTurn!({
+          ...resumeInput,
+          messageId: MessageId.make("goal-orphan-pause-resume-msg"),
+        });
+        yield* harness.firstTerminal;
+
+        assert.deepEqual(providerGoals(harness.events), ["active", "active", "complete"]);
+        assert.deepEqual(
+          harness.terminalEvents().map((event) => event.status),
+          ["completed"],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
   });
 
   describe("Codex file-change approval paths", () => {

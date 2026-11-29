@@ -12565,9 +12565,14 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         scenario === "resume-untagged"
       ) {
         assert.deepInclude(after.messages.at(-1), {
-          text: "Continue where you left off.",
+          text: "",
           createdBy: "agent",
           creationSource: "server",
+          notification: {
+            source: { kind: "system" },
+            outcome: "updated",
+            summary: "Resumed thread",
+          },
         });
         const continuation = after.runs.at(-1)!;
         assert.equal(continuation.status, "starting");
@@ -12655,7 +12660,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           resumed.turnItems.flatMap((item) =>
             item.type === "user_message" && visible(item) ? [item.runId] : [],
           ),
-          [run.id, resumed.runs.at(-1)!.id],
+          [run.id],
         );
         assert.deepEqual(
           resumed.turnItems.flatMap((item) =>

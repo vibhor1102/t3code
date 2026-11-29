@@ -2678,6 +2678,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           string,
           { readonly context: ActiveCodexTurnContext; readonly retry: ActiveCodexProviderRetry }
         >();
+        const goalsPausedForOrphanTurn = new Set<string>();
         const goalActivations = new Map<
           string,
           { stopped: boolean; wakeObjective: string | undefined }
@@ -5834,6 +5835,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeThreadId: payload.threadId,
                 nativeTurnId: payload.turn.id,
               });
+              goalsPausedForOrphanTurn.add(payload.threadId);
               yield* client
                 .request("thread/goal/set", { threadId: payload.threadId, status: "paused" })
                 .pipe(
@@ -8554,6 +8556,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               status: "active",
             });
             goalsByNativeThread.set(threadId, providerGoalFromCodex(goal));
+            goalsPausedForOrphanTurn.delete(threadId);
             if (activation.stopped) {
               const paused = yield* client.request("thread/goal/set", {
                 threadId,
@@ -8621,6 +8624,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               );
             }
             goalsPausedForWake.delete(threadId);
+            goalsPausedForOrphanTurn.delete(threadId);
             if (command.type === "clear") {
               const { cleared } = yield* client.request("thread/goal/clear", { threadId });
               goalsByNativeThread.set(threadId, null);
@@ -9108,6 +9112,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 goalsByNativeThread.get(nativeThreadId)?.status === "paused"
               ) {
                 return yield* activateGoal(turnInput, nativeThreadId, toCodexInput(turnInput));
+              }
+              const goalStatus =
+                nativeThreadId == null
+                  ? undefined
+                  : (goalsByNativeThread.get(nativeThreadId)?.status ??
+                    turnInput.providerThread.goal?.status);
+              if (
+                nativeThreadId != null &&
+                (goalStatus === "usage_limited" ||
+                  (continuation && goalsPausedForOrphanTurn.delete(nativeThreadId)))
+              ) {
+                return yield* activateGoal(
+                  turnInput,
+                  nativeThreadId,
+                  continuation ? Effect.succeed([]) : toCodexInput(turnInput),
+                );
               }
               // Not in startNativeTurn: a capacity retry would replay its captured, possibly stale title.
               if (nativeThreadId != null) {

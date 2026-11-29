@@ -76,7 +76,7 @@ export function limitRecoveryCommand(
     ...(recovery.requestId === undefined
       ? {}
       : { usageLimitRecoveryRequestId: recovery.requestId }),
-    text: "Continue where you left off.",
+    text: "",
     attachments: [],
     dispatchMode: { type: "start_immediately" },
     createdBy: "agent",
