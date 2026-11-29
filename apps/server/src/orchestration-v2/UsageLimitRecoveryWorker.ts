@@ -1,7 +1,11 @@
 import { CommandId, MessageId, type OrchestrationV2Command } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import * as DueHint from "../scheduling/DueHint.ts";
@@ -14,6 +18,7 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
+const POST_WAKE_NETWORK_WAIT_MS = 60_000;
 
 export function limitRecoveryCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
@@ -88,7 +93,38 @@ const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
   event.type.startsWith("provider-session.") ||
   (event.type === "turn-item.updated" && event.payload.type === "error");
 
-const makeSweep = Effect.gen(function* () {
+const defaultNetworkReadyCheck = Effect.gen(function* () {
+  const platform = yield* Effect.serviceOption(HostProcess.Platform);
+  const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+  if (Option.isNone(platform) || Option.isNone(spawner) || platform.value !== "linux") {
+    return true;
+  }
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const child = yield* spawner.value.spawn(
+        ChildProcess.make("nmcli", ["-t", "-f", "STATE", "general"], {
+          detached: false,
+          shell: false,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "ignore",
+        }),
+      );
+      const output = yield* child.stdout.pipe(Stream.decodeText(), Stream.mkString);
+      const exitCode = Number(yield* child.exitCode);
+      if (exitCode !== 0) return true;
+      const state = output.trim().toLowerCase();
+      return state === "" || state.startsWith("connected");
+    }),
+  ).pipe(
+    Effect.timeout("2 seconds"),
+    Effect.orElseSucceed(() => true),
+  );
+});
+
+export const makeSweep = Effect.fn("UsageLimitRecoveryWorker.makeSweep")(function* (
+  isNetworkReady: Effect.Effect<boolean> = defaultNetworkReadyCheck,
+) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -112,6 +148,8 @@ const makeSweep = Effect.gen(function* () {
       snooze: preferences.snoozeLimitedThreads,
     });
     let acted = false;
+    let checkedNetwork = false;
+    let networkReady = true;
     for (const thread of candidates) {
       const command = limitRecoveryCommand(
         thread,
@@ -120,6 +158,20 @@ const makeSweep = Effect.gen(function* () {
         preferences.snoozeLimitedThreads,
       );
       if (command === null) continue;
+      if (command.type === "message.dispatch" && preferences.wakeOnUsageLimitReset) {
+        const resetMs = thread.usageLimitResetAt ? Date.parse(thread.usageLimitResetAt) : NaN;
+        if (Number.isFinite(resetMs) && nowMs - resetMs < POST_WAKE_NETWORK_WAIT_MS) {
+          if (!checkedNetwork) {
+            checkedNetwork = true;
+            networkReady = yield* isNetworkReady;
+          }
+          if (!networkReady) {
+            // Keep re-checking on the next 5s scheduler tick until Wi-Fi settles after wake.
+            acted = true;
+            continue;
+          }
+        }
+      }
       acted = true;
       yield* Effect.gen(function* () {
         if (command.type === "thread.metadata.update" && command.limitRecovery != null) {
@@ -149,7 +201,7 @@ const makeSweep = Effect.gen(function* () {
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
-    const sweep = yield* makeSweep;
+    const sweep = yield* makeSweep();
     const scheduler = yield* Scheduler.Scheduler;
     yield* scheduler.register("usage-limit-recovery", sweep());
   }),

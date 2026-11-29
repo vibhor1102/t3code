@@ -541,6 +541,12 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("usage quota rate limit reset recover continue")],
   },
   {
+    id: "wake-on-usage-limit-reset",
+    title: msg("Wake computer for limit reset"),
+    to: "/settings/threads",
+    searchTerms: [msg("sleep suspend wake rtc usage quota rate limit reset auto resume lid")],
+  },
+  {
     id: "working-shelf",
     title: msg("Working section"),
     to: "/settings/general",

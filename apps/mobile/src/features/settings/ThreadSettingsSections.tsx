@@ -106,6 +106,7 @@ export function AutoSettleSettingsRows(props: {
   const writeToAll = (
     patch: Partial<AutoSettleSettings> & {
       autoResumeLimitedThreads?: boolean;
+      wakeOnUsageLimitReset?: boolean;
       snoozeLimitedThreads?: boolean;
     },
   ) => props.write(patch);
@@ -140,6 +141,14 @@ export function AutoSettleSettingsRows(props: {
             value={uniformMobileSetting(displayTargets, "autoResumeLimitedThreads")}
             disabled={disabledFor("autoResumeLimitedThreads")}
             onValueChange={(value) => writeToAll({ autoResumeLimitedThreads: value })}
+          />
+          <SettingsSwitchRow
+            icon="clock"
+            label={gt`Wake computer for limit reset`}
+            subtitle={gt`Wake the host from sleep shortly before an armed usage limit resets so auto-resume can continue the thread.`}
+            value={uniformMobileSetting(displayTargets, "wakeOnUsageLimitReset")}
+            disabled={disabledFor("wakeOnUsageLimitReset")}
+            onValueChange={(value) => writeToAll({ wakeOnUsageLimitReset: value })}
           />
           <SettingsSwitchRow
             icon="clock"

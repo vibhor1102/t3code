@@ -1,8 +1,10 @@
 import * as Duration from "effect/Duration";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -17,6 +19,8 @@ import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import { forkParked } from "../serverActivation.ts";
 import * as Settings from "../serverSettings.ts";
+import * as HostPowerMonitor from "./HostPowerMonitor.ts";
+import * as WakeAlarm from "./WakeAlarm.ts";
 
 // Bridges gaps between back-to-back runs, so a long-idle machine does not sleep mid-queue.
 const RELEASE_GRACE = Duration.seconds(60);
@@ -153,6 +157,7 @@ export const layer = Layer.effectDiscard(
     const events = yield* OrchestrationEventStore.OrchestrationEventStore;
     const sql = yield* SqlClient.SqlClient;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const hostPower = yield* Effect.serviceOption(HostPowerMonitor.HostPowerMonitor);
 
     const hasActiveRun = sql<{ readonly active: number }>`
       SELECT EXISTS (
@@ -163,43 +168,87 @@ export const layer = Layer.effectDiscard(
       Effect.map((rows) => rows[0]?.active === 1),
       retryWithBackoff("keep-awake could not read active runs"),
     );
+    const hasPendingWakeHold = Effect.gen(function* () {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const wakeAtMs = yield* WakeAlarm.queryNextArmedLimitWakeAt(sql, nowMs);
+      return WakeAlarm.isWithinWakeHoldWindow(wakeAtMs, nowMs);
+    }).pipe(Effect.orElseSucceed(() => false));
+    const wakeHoldEnabledRef = Ref.makeUnsafe(false);
     // Read the cursor before the snapshot so a run changing in between is replayed, not missed.
-    const active = Stream.unwrap(
+    const eventStream = Stream.unwrap(
       events.latestApplicationSequence.pipe(
         retryWithBackoff("keep-awake could not read the event cursor"),
         Effect.map((afterSequence) =>
           Stream.concat(
             Stream.succeed(undefined),
-            events
-              .streamApplicationEvents({ afterSequence })
-              .pipe(
-                Stream.filter(
-                  (stored) =>
-                    "event" in stored &&
-                    (stored.event.type === "run.created" || stored.event.type === "run.updated"),
-                ),
+            events.streamApplicationEvents({ afterSequence }).pipe(
+              Stream.filter(
+                (stored) =>
+                  "event" in stored &&
+                  (stored.event.type === "run.created" ||
+                    stored.event.type === "run.updated" ||
+                    stored.event.type.startsWith("thread.") ||
+                    stored.event.type === "turn-item.updated"),
               ),
+              Stream.as(undefined),
+            ),
           ),
         ),
       ),
     ).pipe(
-      Stream.mapEffect(() => hasActiveRun),
       // A failed subscription resubscribes, which re-reads the cursor and the snapshot.
       Stream.tapCause((cause) =>
         Effect.logWarning("keep-awake run event stream failed", { cause }),
       ),
       Stream.retry(backoff),
     );
+    const resumeStream = Option.match(hostPower, {
+      onNone: () => Stream.empty,
+      onSome: (monitor) =>
+        monitor.streamChanges.pipe(
+          Stream.filter((snapshot) => !snapshot.suspended),
+          Stream.as(undefined),
+        ),
+    });
+    const wakePollStream = Stream.tick("5 seconds").pipe(
+      Stream.filterEffect(() => Ref.get(wakeHoldEnabledRef)),
+      Stream.as(undefined),
+    );
+    const activityState = Stream.mergeAll([eventStream, resumeStream, wakePollStream], {
+      concurrency: "unbounded",
+    }).pipe(
+      Stream.mapEffect(() =>
+        Effect.all({
+          busy: hasActiveRun,
+          wakeHold: Ref.get(wakeHoldEnabledRef).pipe(
+            Effect.flatMap((wakeEnabled) =>
+              wakeEnabled ? hasPendingWakeHold : Effect.succeed(false),
+            ),
+          ),
+        }),
+      ),
+    );
     const enabled = Stream.unwrap(
       Effect.gen(function* () {
         const changes = yield* settings.subscribeChanges;
         const current = yield* settings.getSettings.pipe(
-          Effect.map((value) => value.keepAwakeWhileAgentsWork),
-          Effect.orElseSucceed(() => true),
+          Effect.map((value) => ({
+            keepAwake: value.keepAwakeWhileAgentsWork,
+            wakeOnReset: value.wakeOnUsageLimitReset,
+          })),
+          Effect.orElseSucceed(() => ({ keepAwake: true, wakeOnReset: false })),
         );
+        yield* Ref.set(wakeHoldEnabledRef, current.wakeOnReset);
         return Stream.concat(
           Stream.succeed(current),
-          Stream.map(changes, (value) => value.keepAwakeWhileAgentsWork),
+          Stream.mapEffect(changes, (value) =>
+            Ref.set(wakeHoldEnabledRef, value.wakeOnUsageLimitReset).pipe(
+              Effect.as({
+                keepAwake: value.keepAwakeWhileAgentsWork,
+                wakeOnReset: value.wakeOnUsageLimitReset,
+              }),
+            ),
+          ),
         );
       }),
     );
@@ -247,7 +296,12 @@ export const layer = Layer.effectDiscard(
 
     yield* forkParked(
       holdWhileWanted(
-        Stream.zipLatestWith(enabled, active, (on, busy) => on && busy),
+        Stream.zipLatestWith(
+          enabled,
+          activityState,
+          (preferences, state) =>
+            (preferences.keepAwake && state.busy) || (preferences.wakeOnReset && state.wakeHold),
+        ),
         hold,
       ).pipe(Effect.catchCause((cause) => Effect.logWarning("keep-awake stopped", { cause }))),
     );

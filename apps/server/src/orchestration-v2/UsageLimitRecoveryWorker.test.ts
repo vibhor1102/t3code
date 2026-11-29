@@ -14,7 +14,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
-import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import { limitRecoveryCommand, makeSweep } from "./UsageLimitRecoveryWorker.ts";
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {
@@ -104,4 +104,64 @@ describe("limitRecoveryCommand arming", () => {
     const arm = limitRecoveryCommand(thread, true, nowMs);
     assert.equal(arm?.type, "thread.metadata.update");
   });
+});
+
+describe("UsageLimitRecoveryWorker post-wake network wait", () => {
+  it.effect("waits for network readiness shortly after reset, then dispatches once ready", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      let ready = false;
+      const dispatched: Array<string> = [];
+      const candidate: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+        ...failedThread(HOUR_MS, -5_000),
+        limitRecovery: {
+          runId: RunId.make("run:limited"),
+          resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 5_000)),
+          autoResume: true,
+          snooze: false,
+        },
+      };
+      const layer = Layer.effectDiscard(
+        Effect.gen(function* () {
+          const sweep = yield* makeSweep(Effect.sync(() => ready));
+          const scheduler = yield* Scheduler.Scheduler;
+          yield* scheduler.register("usage-limit-recovery", sweep());
+        }),
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getLimitRecoveryWakeAt: () => Effect.succeed(nowMs + 5_000),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command.type);
+                }) as never,
+            }),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.empty,
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({
+                autoResumeLimitedThreads: true,
+                wakeOnUsageLimitReset: true,
+                snoozeLimitedThreads: false,
+              } as never),
+              streamChanges: Stream.never,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("5 seconds");
+        assert.deepEqual(dispatched, []);
+        ready = true;
+        yield* TestClock.adjust("5 seconds");
+        assert.deepEqual(dispatched, ["message.dispatch"]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
 });

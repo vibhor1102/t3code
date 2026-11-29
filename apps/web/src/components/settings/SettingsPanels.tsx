@@ -570,6 +570,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.autoResumeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads
       ? [gt`Resume after usage limits`]
       : []),
+    ...(settings.wakeOnUsageLimitReset !== DEFAULT_UNIFIED_SETTINGS.wakeOnUsageLimitReset
+      ? [gt("Wake computer for limit reset")]
+      : []),
     ...(settings.snoozeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads
       ? [gt`Snooze until limits reset`]
       : []),
@@ -758,6 +761,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       sidebarAutoSettleKeepPullRequests: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
       sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
       autoResumeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads,
+      wakeOnUsageLimitReset: DEFAULT_UNIFIED_SETTINGS.wakeOnUsageLimitReset,
       snoozeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads,
       snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
       responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
@@ -2057,6 +2061,24 @@ export function ThreadsSettingsPanel() {
                 updateSettings({ autoResumeLimitedThreads: Boolean(checked) })
               }
               aria-label={gt`Resume after usage limits`}
+            />
+          }
+        />
+        <SettingsRow
+          serverScoped
+          {...setting("wake-on-usage-limit-reset")}
+          description={gt(
+            "Wake this computer from sleep shortly before an armed usage limit resets so auto-resume can continue the thread. On Linux, requires passwordless RTC wake permissions.",
+          )}
+          settingKeys={["wakeOnUsageLimitReset"]}
+          control={
+            <ScopedSwitch
+              settingKeys={["wakeOnUsageLimitReset"]}
+              checked={settings.wakeOnUsageLimitReset}
+              onCheckedChange={(checked) =>
+                updateSettings({ wakeOnUsageLimitReset: Boolean(checked) })
+              }
+              aria-label={gt("Wake computer for limit reset")}
             />
           }
         />
