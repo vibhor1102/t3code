@@ -27,6 +27,27 @@ const RTC_WAKEALARM_PATH = "/sys/class/rtc/rtc0/wakealarm";
 const RTC_SINCE_EPOCH_PATH = "/sys/class/rtc/rtc0/since_epoch";
 const LINUX_RTCWAKE_PATHS = ["/usr/sbin/rtcwake", "/sbin/rtcwake", "rtcwake"] as const;
 const ALARM_SYNC_INTERVAL = Duration.seconds(30);
+const WALL_CLOCK_JUMP_MS = 45_000;
+
+export function shouldRearmWakeAlarm(input: {
+  readonly armedEpochSec: number | null;
+  readonly desiredEpochSec: number;
+  readonly forceRearm: boolean;
+  readonly nowMs: number;
+  readonly lastSyncWallMs: number | null;
+  readonly sysfsWakealarmRaw?: string | null;
+}): boolean {
+  if (input.forceRearm || input.armedEpochSec === null) return true;
+  if (Math.abs(input.armedEpochSec - input.desiredEpochSec) > 2) return true;
+  if (input.lastSyncWallMs !== null && input.nowMs - input.lastSyncWallMs > WALL_CLOCK_JUMP_MS) {
+    return true;
+  }
+  if (input.sysfsWakealarmRaw !== undefined && input.sysfsWakealarmRaw !== null) {
+    const trimmed = input.sysfsWakealarmRaw.trim();
+    if (trimmed === "" || trimmed === "0") return true;
+  }
+  return false;
+}
 
 export function effectiveWakeAtMs(
   resetAtIso: string | null | undefined,
@@ -235,7 +256,14 @@ export const layer = Layer.effectDiscard(
     const hostPower = yield* Effect.serviceOption(HostPowerMonitor.HostPowerMonitor);
 
     const armedEpochRef = Ref.makeUnsafe<number | null>(null);
+    const lastSyncWallMsRef = Ref.makeUnsafe<number | null>(null);
     const warnedFailureRef = Ref.makeUnsafe(false);
+    const fileSystem = yield* FileSystem.FileSystem;
+
+    const readLinuxSysfsWakealarm =
+      platform === "linux"
+        ? fileSystem.readFileString(RTC_WAKEALARM_PATH).pipe(Effect.orElseSucceed(() => null))
+        : Effect.succeed<string | null>(null);
 
     const clearIfArmed = Effect.fn("WakeAlarm.clearIfArmed")(function* () {
       const previous = yield* Ref.get(armedEpochRef);
@@ -249,17 +277,19 @@ export const layer = Layer.effectDiscard(
 
     yield* Effect.addFinalizer(() => clearIfArmed().pipe(Effect.ignore));
 
-    const sync = Effect.fn("WakeAlarm.sync")(function* () {
+    const sync = Effect.fn("WakeAlarm.sync")(function* (forceRearm = false) {
       const enabled = yield* settings.getSettings.pipe(
         Effect.map((value) => value.wakeOnUsageLimitReset),
         Effect.orElseSucceed(() => false),
       );
       if (!enabled) {
         yield* Ref.set(warnedFailureRef, false);
+        yield* Ref.set(lastSyncWallMsRef, null);
         yield* clearIfArmed();
         return;
       }
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const lastSyncWallMs = yield* Ref.getAndSet(lastSyncWallMsRef, nowMs);
       const wakeAtMs = yield* queryNextArmedLimitWakeAt(sql, nowMs).pipe(
         Effect.orElseSucceed(() => null),
       );
@@ -269,7 +299,19 @@ export const layer = Layer.effectDiscard(
         return;
       }
       const current = yield* Ref.get(armedEpochRef);
-      if (current !== null && Math.abs(current - desiredEpochSec) <= 2) return;
+      const sysfsWakealarmRaw = yield* readLinuxSysfsWakealarm;
+      if (
+        !shouldRearmWakeAlarm({
+          armedEpochSec: current,
+          desiredEpochSec,
+          forceRearm,
+          nowMs,
+          lastSyncWallMs,
+          sysfsWakealarmRaw,
+        })
+      ) {
+        return;
+      }
       const armed = yield* armPlatformWakeAlarm(platform, desiredEpochSec);
       if (armed) {
         yield* Ref.set(armedEpochRef, desiredEpochSec);
@@ -289,10 +331,10 @@ export const layer = Layer.effectDiscard(
       events.latestApplicationSequence.pipe(
         Effect.map((afterSequence) =>
           Stream.concat(
-            Stream.succeed(undefined),
+            Stream.succeed(false),
             events.streamApplicationEvents({ afterSequence }).pipe(
               Stream.filter((stored) => "event" in stored && isRelevantEvent(stored.event.type)),
-              Stream.as(undefined),
+              Stream.as(false),
             ),
           ),
         ),
@@ -300,19 +342,20 @@ export const layer = Layer.effectDiscard(
       ),
     );
     const settingsTriggers = Stream.unwrap(
-      settings.subscribeChanges.pipe(Effect.map((changes) => Stream.as(changes, undefined))),
+      settings.subscribeChanges.pipe(Effect.map((changes) => Stream.as(changes, false))),
     );
+    // Re-arm hardware wake after sleep/wake transitions since S3 resume can clear the RTC alarm.
     const powerTriggers = Option.match(hostPower, {
       onNone: () => Stream.empty,
-      onSome: (monitor) => Stream.as(monitor.streamChanges, undefined),
+      onSome: (monitor) => Stream.as(monitor.streamChanges, true),
     });
-    const periodicTriggers = Stream.tick(ALARM_SYNC_INTERVAL).pipe(Stream.as(undefined));
+    const periodicTriggers = Stream.tick(ALARM_SYNC_INTERVAL).pipe(Stream.as(false));
 
     yield* forkParked(
       Stream.mergeAll([eventTriggers, settingsTriggers, powerTriggers, periodicTriggers], {
         concurrency: "unbounded",
       }).pipe(
-        Stream.mapEffect(() => sync().pipe(Effect.ignore)),
+        Stream.mapEffect((forceRearm) => sync(forceRearm).pipe(Effect.ignore)),
         Stream.runDrain,
         Effect.catchCause((cause) => Effect.logWarning("wake-alarm stopped", { cause })),
       ),

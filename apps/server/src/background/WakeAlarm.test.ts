@@ -40,4 +40,22 @@ describe("WakeAlarm helpers", () => {
     expect(WakeAlarm.isWithinWakeHoldWindow(wakeAtMs, wakeAtMs + 30_000)).toBe(true);
     expect(WakeAlarm.isWithinWakeHoldWindow(wakeAtMs, wakeAtMs + 120_000)).toBe(false);
   });
+
+  it("re-arms when forced, after a wall-clock jump, or when sysfs wakealarm is cleared", () => {
+    const base = {
+      armedEpochSec: 1_800_000_000,
+      desiredEpochSec: 1_800_000_000,
+      forceRearm: false,
+      nowMs: 1_799_990_000_000,
+      lastSyncWallMs: 1_799_989_970_000,
+      sysfsWakealarmRaw: "1800000000\n",
+    };
+    expect(WakeAlarm.shouldRearmWakeAlarm(base)).toBe(false);
+    expect(WakeAlarm.shouldRearmWakeAlarm({ ...base, forceRearm: true })).toBe(true);
+    expect(WakeAlarm.shouldRearmWakeAlarm({ ...base, lastSyncWallMs: 1_799_989_900_000 })).toBe(
+      true,
+    );
+    expect(WakeAlarm.shouldRearmWakeAlarm({ ...base, sysfsWakealarmRaw: "" })).toBe(true);
+    expect(WakeAlarm.shouldRearmWakeAlarm({ ...base, sysfsWakealarmRaw: "0\n" })).toBe(true);
+  });
 });
