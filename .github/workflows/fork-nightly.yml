@@ -16,7 +16,7 @@ env:
   UPSTREAM_REPO: pingdotgg/t3code
   FIRST_PUBLISHED_AT: "2026-11-23T02:49:26Z"
   FORK_PATCH_BRANCH: fork/patches-5305
-  FORK_PATCH_BASE: bc0f04da94f64b5e487c598761a43b4cf06b2ac9
+  FORK_PATCH_BASE: 772e3d4d694ca689c8e7e4f089358177ad4ea167
   NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$'
 
 jobs:
