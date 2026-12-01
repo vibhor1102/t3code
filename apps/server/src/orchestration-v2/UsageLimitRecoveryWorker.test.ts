@@ -1,5 +1,13 @@
 import { assert, describe, it } from "@effect/vitest";
-import { RunId, ThreadId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  UsageLimitSourceId,
+  type OrchestrationV2Command,
+  type OrchestrationV2DomainEvent,
+} from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -8,8 +16,10 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -163,5 +173,160 @@ describe("UsageLimitRecoveryWorker post-wake network wait", () => {
         assert.deepEqual(dispatched, ["message.dispatch"]);
       }).pipe(Effect.provide(layer));
     }),
+  );
+});
+
+describe("UsageLimitRecoveryWorker early cliproxy quota restoration", () => {
+  it.effect(
+    "resumes early when hub quota is restored and applies 1-strike guard if it immediately hits usage_limit again",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const resetAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs + 60_000));
+        const instanceId = ProviderInstanceId.make("provider-claude");
+        const baseCandidate: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+          ...failedThread(5_000, -60_000),
+          usageLimitResetAt: resetAt,
+          limitRecovery: {
+            runId: RunId.make("run:limited"),
+            resetAt,
+            autoResume: true,
+            snooze: false,
+          },
+          modelSelection: {
+            provider: "claudeAgent",
+            instanceId,
+            model: "claude-sonnet-4-6",
+          },
+        };
+        let candidate: ProjectionStore.ProjectionLimitRecoveryCandidate | null = baseCandidate;
+        let sources: ReadonlyArray<UsageLimitSources.UsageLimitSourceSnapshot> = [];
+        const sourceChanges =
+          yield* Queue.unbounded<ReadonlyArray<UsageLimitSources.UsageLimitSourceSnapshot>>();
+        const dispatched: Array<OrchestrationV2Command> = [];
+
+        const layer = Layer.effectDiscard(
+          Effect.gen(function* () {
+            const sweep = yield* makeSweep(Effect.succeed(true));
+            const scheduler = yield* Scheduler.Scheduler;
+            yield* scheduler.register("usage-limit-recovery", sweep());
+          }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Scheduler.layer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getLimitRecoveryCandidates: () => Effect.succeed(candidate ? [candidate] : []),
+                getLimitRecoveryWakeAt: () => Effect.succeed(nowMs + 60_000),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    dispatched.push(command);
+                    candidate = null;
+                  }) as never,
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.empty,
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  autoResumeLimitedThreads: true,
+                  wakeOnUsageLimitReset: false,
+                  snoozeLimitedThreads: false,
+                } as never),
+                streamChanges: Stream.never,
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([
+                  {
+                    instanceId,
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    auth: { endpoint: "http://hub.test" },
+                  } as never,
+                ]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.sync(() => sources),
+                streamChanges: Stream.fromQueue(sourceChanges),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // Initial sweep: no fresh hub quota -> does not dispatch early.
+          yield* TestClock.adjust("5 seconds");
+          assert.equal(dispatched.length, 0);
+
+          // Hub poll succeeds with room left -> wakes and dispatches early.
+          sources = [
+            {
+              id: UsageLimitSourceId.make("hub"),
+              kind: "cliproxy",
+              label: "hub",
+              origin: "http://hub.test",
+              checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 5_000)),
+              accounts: [
+                {
+                  id: "account-1",
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  usageLimits: {
+                    checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 5_000)),
+                    windows: [],
+                  },
+                },
+              ],
+            },
+          ];
+          yield* Queue.offer(sourceChanges, sources);
+          yield* TestClock.adjust("5 seconds");
+          assert.equal(dispatched.length, 1);
+          assert.equal(dispatched[0]?.type, "message.dispatch");
+          if (dispatched[0]?.type === "message.dispatch") {
+            assert.equal(dispatched[0].usageLimitQuotaRestored, true);
+          }
+
+          // Simulated resumed run immediately fails again with usage_limit for the same resetAt.
+          candidate = {
+            ...baseCandidate,
+            latestRunId: RunId.make("run:retry-1"),
+            latestRunCompletedAt: DateTime.makeUnsafe(nowMs + 12_000),
+            updatedAt: DateTime.makeUnsafe(nowMs + 12_000),
+            limitRecovery: {
+              runId: RunId.make("run:retry-1"),
+              resetAt,
+              autoResume: true,
+              snooze: false,
+            },
+          };
+          sources = [
+            {
+              ...sources[0]!,
+              checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 15_000)),
+              accounts: [
+                {
+                  ...sources[0]!.accounts[0]!,
+                  usageLimits: {
+                    checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 15_000)),
+                    windows: [],
+                  },
+                },
+              ],
+            },
+          ];
+          yield* Queue.offer(sourceChanges, sources);
+          yield* TestClock.adjust("5 seconds");
+          // 1-strike guard blocks another early resume in this reset window.
+          assert.equal(dispatched.length, 1);
+
+          // Once resetAt passes, normal recovery dispatches without usageLimitQuotaRestored.
+          yield* TestClock.adjust("50 seconds");
+          assert.equal(dispatched.length, 2);
+          if (dispatched[1]?.type === "message.dispatch") {
+            assert.isUndefined(dispatched[1].usageLimitQuotaRestored);
+          }
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

@@ -7,24 +7,29 @@ import * as Option from "effect/Option";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import type { OrchestrationV2DomainEvent, ServerProvider } from "@t3tools/contracts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { instanceHubs } from "@t3tools/shared/usageLimits";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 const POST_WAKE_NETWORK_WAIT_MS = 60_000;
+const EARLY_QUOTA_RESUME_FAIL_WINDOW_MS = 2 * 60_000;
 
 export function limitRecoveryCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
   autoResume: boolean,
   nowMs: number,
   snooze = false,
+  quotaRestored = false,
 ): OrchestrationV2Command | null {
   if (
     thread.status !== "failed" ||
@@ -62,7 +67,7 @@ export function limitRecoveryCommand(
   }
   if (
     !recovery.autoResume ||
-    resetMs > nowMs ||
+    (!quotaRestored && resetMs > nowMs) ||
     (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
   )
     return null;
@@ -76,6 +81,7 @@ export function limitRecoveryCommand(
     ...(recovery.requestId === undefined
       ? {}
       : { usageLimitRecoveryRequestId: recovery.requestId }),
+    ...(quotaRestored && resetMs > nowMs ? { usageLimitQuotaRestored: true } : {}),
     text: "",
     attachments: [],
     dispatchMode: { type: "start_immediately" },
@@ -129,6 +135,13 @@ export const makeSweep = Effect.fn("UsageLimitRecoveryWorker.makeSweep")(functio
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const providerRegistryOption = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  const usageLimitSourcesOption = yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources);
+  const earlyResumedByThread = new Map<
+    string,
+    { readonly sourceRunId: string; readonly dispatchedAtMs: number; readonly resetAt: string }
+  >();
+  const earlyBlockedResetByThread = new Map<string, string>();
   const due = DueHint.make();
   yield* forkParked(
     Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
@@ -136,6 +149,11 @@ export const makeSweep = Effect.fn("UsageLimitRecoveryWorker.makeSweep")(functio
     ),
   );
   yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
+  if (Option.isSome(usageLimitSourcesOption)) {
+    yield* forkParked(
+      Stream.runForEach(usageLimitSourcesOption.value.streamChanges, () => due.invalidate),
+    );
+  }
   return Effect.fn("UsageLimitRecoveryWorker.sweep", { attributes: routineSpan })(function* () {
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
@@ -146,20 +164,73 @@ export const makeSweep = Effect.fn("UsageLimitRecoveryWorker.makeSweep")(functio
       now,
       autoResume: preferences.autoResumeLimitedThreads,
       snooze: preferences.snoozeLimitedThreads,
+      ...(Option.isSome(usageLimitSourcesOption) ? { includeWaitingArmed: true } : {}),
     });
     let acted = false;
     let checkedNetwork = false;
     let networkReady = true;
+    let cachedProviders: ReadonlyArray<ServerProvider> | null = null;
+    let cachedSources: ReadonlyArray<UsageLimitSources.UsageLimitSourceSnapshot> | null = null;
     for (const thread of candidates) {
+      const blockedResetAt = earlyBlockedResetByThread.get(thread.id);
+      if (blockedResetAt !== undefined && blockedResetAt !== thread.usageLimitResetAt) {
+        earlyBlockedResetByThread.delete(thread.id);
+      }
+      const pendingEarlyResume = earlyResumedByThread.get(thread.id);
+      if (
+        pendingEarlyResume !== undefined &&
+        pendingEarlyResume.sourceRunId !== thread.latestRunId
+      ) {
+        if (
+          thread.usageLimitResetAt === pendingEarlyResume.resetAt &&
+          nowMs - pendingEarlyResume.dispatchedAtMs <= EARLY_QUOTA_RESUME_FAIL_WINDOW_MS
+        ) {
+          earlyBlockedResetByThread.set(thread.id, thread.usageLimitResetAt);
+        }
+        earlyResumedByThread.delete(thread.id);
+      }
+
+      let quotaRestored = false;
+      const resetMs = thread.usageLimitResetAt ? Date.parse(thread.usageLimitResetAt) : NaN;
+      if (
+        Option.isSome(usageLimitSourcesOption) &&
+        Option.isSome(providerRegistryOption) &&
+        preferences.autoResumeLimitedThreads &&
+        thread.limitRecovery?.autoResume === true &&
+        Number.isFinite(resetMs) &&
+        resetMs > nowMs &&
+        earlyBlockedResetByThread.get(thread.id) !== thread.usageLimitResetAt &&
+        thread.modelSelection != null
+      ) {
+        cachedProviders ??= yield* providerRegistryOption.value.getProviders;
+        cachedSources ??= yield* usageLimitSourcesOption.value.current;
+        const provider = cachedProviders.find(
+          (candidate) => candidate.instanceId === thread.modelSelection!.instanceId,
+        );
+        if (provider) {
+          const afterMs = DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt);
+          quotaRestored = UsageLimitSources.hubPoolHasAvailableQuota(
+            instanceHubs(provider, cachedSources),
+            provider.driver,
+            thread.modelSelection.model ?? null,
+            afterMs,
+          );
+        }
+      }
+
       const command = limitRecoveryCommand(
         thread,
         preferences.autoResumeLimitedThreads,
         nowMs,
         preferences.snoozeLimitedThreads,
+        quotaRestored,
       );
       if (command === null) continue;
-      if (command.type === "message.dispatch" && preferences.wakeOnUsageLimitReset) {
-        const resetMs = thread.usageLimitResetAt ? Date.parse(thread.usageLimitResetAt) : NaN;
+      if (
+        command.type === "message.dispatch" &&
+        !command.usageLimitQuotaRestored &&
+        preferences.wakeOnUsageLimitReset
+      ) {
         if (Number.isFinite(resetMs) && nowMs - resetMs < POST_WAKE_NETWORK_WAIT_MS) {
           if (!checkedNetwork) {
             checkedNetwork = true;
@@ -182,6 +253,17 @@ export const makeSweep = Effect.fn("UsageLimitRecoveryWorker.makeSweep")(functio
           });
         } else {
           yield* threads.dispatch(command);
+          if (
+            command.type === "message.dispatch" &&
+            command.usageLimitQuotaRestored &&
+            thread.usageLimitResetAt
+          ) {
+            earlyResumedByThread.set(thread.id, {
+              sourceRunId: thread.latestRunId,
+              dispatchedAtMs: nowMs,
+              resetAt: thread.usageLimitResetAt,
+            });
+          }
         }
       }).pipe(
         Effect.catchCause((cause) =>

@@ -317,6 +317,25 @@ export const layer = Layer.effect(UsageLimitSources, make).pipe(
 );
 
 /** A hub returns a usage limit only when every account it routes the model to is spent. */
+export function hubPoolHasAvailableQuota(
+  sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  driver: ProviderDriverKind,
+  model: string | null,
+  afterMs: number,
+): boolean {
+  const routes = hubRoutes(sources, driver, model);
+  for (const account of sources.flatMap((source) => source.accounts).filter(routes)) {
+    if (account.usageLimits.unavailable) continue;
+    const checkedAtMs = Date.parse(account.usageLimits.checkedAt);
+    if (!Number.isFinite(checkedAtMs) || checkedAtMs <= afterMs) continue;
+    const spent = account.usageLimits.windows.some(
+      (window) => window.usedPercent >= 100 && windowLimitsModel(window, model),
+    );
+    if (!spent) return true;
+  }
+  return false;
+}
+
 export function hubPoolResetAt(
   sources: ReadonlyArray<UsageLimitSourceSnapshot>,
   driver: ProviderDriverKind,
