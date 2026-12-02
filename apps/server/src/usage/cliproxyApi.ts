@@ -42,6 +42,8 @@ const AuthFile = Schema.Struct({
   provider: Schema.String,
   email: Schema.optional(Schema.String),
   disabled: Schema.optional(Schema.Boolean),
+  unavailable: Schema.optional(Schema.Boolean),
+  status_message: Schema.optional(Schema.String),
   id_token: Schema.optional(
     Schema.Struct({
       chatgpt_account_id: Schema.optional(Schema.String),
@@ -429,6 +431,17 @@ const HUB_PROVIDERS = new Map<string, HubProvider>([
   ],
 ]);
 
+const QUOTA_COOLDOWN_STATUS_PATTERN = /usage_limit|quota|rate_limit|too many requests|\b429\b/i;
+
+function isQuotaCooldownStatus(account: AuthFile): boolean {
+  return (
+    account.unavailable === true &&
+    account.disabled !== true &&
+    typeof account.status_message === "string" &&
+    QUOTA_COOLDOWN_STATUS_PATTERN.test(account.status_message)
+  );
+}
+
 export const makeCliproxyApi = Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient;
   const digest = yield* Digest.Digest;
@@ -437,13 +450,14 @@ export const makeCliproxyApi = Effect.gen(function* () {
     hub: CliproxyHub,
     path: string,
     body?: unknown,
+    version: "v0" | "v8" = "v0",
   ) {
     const url = yield* Effect.try({
       try: () => {
         const base = new URL(hub.url);
         // Users often paste the hub's web panel URL, which ends in management.html.
         base.pathname = base.pathname.replace(/(\/management\.html)?\/?$/i, "/");
-        return new URL(`v0/management/${path}`, base).toString();
+        return new URL(`${version}/management/${path}`, base).toString();
       },
       catch: () => new UsageLimitSourceError({ detail: "The hub URL is not valid." }),
     });
@@ -528,6 +542,25 @@ export const makeCliproxyApi = Effect.gen(function* () {
         }),
       ),
     );
+    if (
+      isQuotaCooldownStatus(account) &&
+      !reading.usageLimits.unavailable &&
+      reading.usageLimits.windows.length > 0 &&
+      reading.usageLimits.windows.every((window) => window.usedPercent < 100)
+    ) {
+      yield* management(
+        hub,
+        "routing/cooldown/reset",
+        { auth_index: account.auth_index },
+        "v8",
+      ).pipe(
+        Effect.timeout(OPTIONAL_HUB_CALL_TIMEOUT),
+        Effect.tap(() =>
+          Effect.logInfo("usage.cliproxy.cooldown-reset", { accountId: account.id }),
+        ),
+        Effect.ignore,
+      );
+    }
     return { id: account.id, driver: provider.driver, ...reading };
   });
 

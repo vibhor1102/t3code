@@ -83,7 +83,7 @@ function fixture(
           request,
           Response.json({ files: options.accounts ?? accounts }),
         );
-      if (path.endsWith("/reset-quota"))
+      if (path.endsWith("/reset-quota") || path.endsWith("/v8/management/routing/cooldown/reset"))
         return HttpClientResponse.fromWeb(
           request,
           Response.json({}, { status: options.cooldownStatus ?? 200 }),
@@ -372,6 +372,40 @@ describe("CLIProxyAPI built-in management API", () => {
         unreadProviders: ["antigravity", "kimi-ai"],
       });
       expect(test.requests.every((request) => request.path.endsWith("/auth-files"))).toBe(true);
+    }),
+  );
+
+  it.effect("resets stale hub quota cooldowns when live usage shows available quota", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          {
+            ...accounts[0]!,
+            unavailable: true,
+            status_message: '{"error":{"type":"usage_limit_reached"}}',
+          },
+          {
+            ...accounts[1]!,
+            unavailable: true,
+            status_message: "invalid_token",
+          },
+        ],
+        upstream: (request) => ({
+          status: 200,
+          body: {
+            rate_limit: {
+              primary_window: { used_percent: request.auth_index === "a" ? 0 : 100 },
+            },
+          },
+        }),
+      });
+      const api = yield* test.api;
+      yield* api.readAccounts(config);
+      const resets = test.requests.filter((request) =>
+        request.path.endsWith("/v8/management/routing/cooldown/reset"),
+      );
+      expect(resets).toHaveLength(1);
+      expect(resets[0]?.body).toEqual({ auth_index: "a" });
     }),
   );
 });
