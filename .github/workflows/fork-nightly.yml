@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "17,47 * * * *"
   workflow_dispatch:
+    inputs:
+      hotfix:
+        description: "Publish an urgent hotfix (.1, .2, ...) on top of the latest nightly without deleting releases"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: fork-nightly
@@ -15,25 +21,42 @@ permissions:
 env:
   UPSTREAM_REPO: pingdotgg/t3code
   FIRST_PUBLISHED_AT: "2026-11-23T02:49:26Z"
-  FORK_PATCH_BRANCH: fork/patches-5305
+  FORK_PATCH_BRANCH: fork/patches
   FORK_PATCH_BASE: 909351f92e9a6ef8d01887972774967db4c98165
   NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$'
+  FORK_NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+(\.[0-9]+)?$'
 
 jobs:
   discover:
     if: github.repository == 'vibhor1102/t3code'
     runs-on: ubuntu-24.04
     outputs:
-      tags: ${{ steps.releases.outputs.tags }}
+      targets: ${{ steps.releases.outputs.targets }}
     steps:
-      - name: Find unpublished upstream nightlies
+      - name: Find unpublished upstream nightlies or next hotfix target
         id: releases
         env:
           GH_TOKEN: ${{ github.token }}
+          HOTFIX: ${{ github.event_name == 'workflow_dispatch' && inputs.hotfix }}
         run: |
           set -euo pipefail
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
             jq -s '[.[][] | select(.prerelease and (.draft | not)) | .tag_name]' > "$RUNNER_TEMP/published.json"
+
+          if [[ "$HOTFIX" == "true" ]]; then
+            jq -c --arg pattern "$FORK_NIGHTLY_PATTERN" '
+              [ .[] | select(test($pattern)) ]
+              | sort_by([scan("[0-9]+") | tonumber])
+              | last as $latest
+              | if $latest == null then [] else
+                  ($latest | capture("^(?<base>v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9]{8}\\.[0-9]+)(?:\\.(?<patch>[0-9]+))?$")) as $m
+                  | ([ .[] | capture("^" + ($m.base | gsub("\\."; "\\.")) + "\\.(?<n>[0-9]+)$").n | tonumber ] | max // 0) as $max_patch
+                  | [{ upstream_tag: $m.base, release_tag: ($m.base + "." + (($max_patch + 1) | tostring)) }]
+                end
+            ' "$RUNNER_TEMP/published.json" > "$RUNNER_TEMP/targets.json"
+            echo "targets=$(cat "$RUNNER_TEMP/targets.json")" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # Walk back to the first mirrored nightly so a missed run does not skip a release.
           for ((page = 1; ; page++)); do
@@ -49,14 +72,15 @@ jobs:
             fi
           done | jq -cs --slurpfile published "$RUNNER_TEMP/published.json" '
             map(select(.tag as $tag | $published[0] | index($tag) | not))
-            | unique_by(.tag) | sort_by(.published) | reverse | .[:12] | map(.tag)
-          ' > "$RUNNER_TEMP/tags.json"
-          echo "tags=$(cat "$RUNNER_TEMP/tags.json")" >> "$GITHUB_OUTPUT"
+            | unique_by(.tag) | sort_by(.published) | reverse | .[:12]
+            | map({ upstream_tag: .tag, release_tag: .tag })
+          ' > "$RUNNER_TEMP/targets.json"
+          echo "targets=$(cat "$RUNNER_TEMP/targets.json")" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build ${{ matrix.tag }}
+    name: Build ${{ matrix.target.release_tag }}
     needs: discover
-    if: needs.discover.outputs.tags != '[]'
+    if: needs.discover.outputs.targets != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     permissions:
@@ -65,24 +89,26 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        tag: ${{ fromJSON(needs.discover.outputs.tags) }}
+        target: ${{ fromJSON(needs.discover.outputs.targets) }}
     env:
-      RELEASE_TAG: ${{ matrix.tag }}
+      UPSTREAM_RELEASE_TAG: ${{ matrix.target.upstream_tag }}
+      RELEASE_TAG: ${{ matrix.target.release_tag }}
       T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
       T3CODE_TELEMETRY_CHANNEL: dev
     steps:
       - name: Check out the upstream release tag
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ $NIGHTLY_PATTERN ]]
+          [[ "$UPSTREAM_RELEASE_TAG" =~ $NIGHTLY_PATTERN ]]
+          [[ "$RELEASE_TAG" =~ $FORK_NIGHTLY_PATTERN ]]
           git init .
           git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
           # Fetch blobless history so merge-base can resolve the patch base without downloading all blobs.
-          git fetch --filter=blob:none --no-tags upstream "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          git fetch --filter=blob:none --no-tags upstream "refs/tags/$UPSTREAM_RELEASE_TAG"
           git sparse-checkout set --no-cone '/*' '!/.repos/'
-          git checkout --detach "refs/tags/$RELEASE_TAG"
+          git checkout --detach FETCH_HEAD
           {
-            echo "UPSTREAM_TAG=$RELEASE_TAG"
+            echo "UPSTREAM_TAG=$UPSTREAM_RELEASE_TAG"
             echo "UPSTREAM_COMMIT=$(git rev-parse HEAD)"
           } >> "$GITHUB_ENV"
           # Read only the public Connect configuration documented for source builds.
@@ -241,7 +267,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
-            jq -s --arg pattern "$NIGHTLY_PATTERN" '
+            jq -s --arg pattern "$FORK_NIGHTLY_PATTERN" '
               [.[][] | select(.prerelease and (.draft | not) and (.tag_name | test($pattern))
                 and (.assets | any(.name == "nightly-linux.yml"))
                 and (.assets | any(.name == "T3-Code-Nightly-x86_64.AppImage")))]
