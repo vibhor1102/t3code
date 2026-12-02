@@ -10,10 +10,7 @@ export function cloudSpeechDisclosure(
 ) {
   if (provider === "gemini")
     return resolve(
-      msg(
-        "After you stop, {environment} sends the recording and vocabulary hints to Google. Google may use free-tier recordings and transcripts to improve its products.",
-        { environment },
-      ),
+      msg`After you stop, ${{ environment }} sends the recording and vocabulary hints to Google. Google may use free-tier recordings and transcripts to improve its products.`,
     );
   return provider === "openrouter"
     ? resolve(

@@ -122,8 +122,18 @@ function openRouterBody(model: string, audio: ArrayBuffer, language: string) {
   });
 }
 
+function geminiLanguageCode(language: string): string | null {
+  if (language === "auto") return null;
+  try {
+    const locale = new Intl.Locale(language).maximize();
+    return locale.region ? `${locale.language}-${locale.region}` : locale.language;
+  } catch {
+    return null;
+  }
+}
+
 function geminiBody(audio: ArrayBuffer, language: string, options: SpeechTranscriptionOptions) {
-  const locale = language === "auto" ? null : new Intl.Locale(language).maximize();
+  const languageCode = geminiLanguageCode(language);
   return HttpClientRequest.bodyJsonUnsafe({
     model: "models/gemini-3.5-transcribe",
     store: false,
@@ -131,7 +141,7 @@ function geminiBody(audio: ArrayBuffer, language: string, options: SpeechTranscr
     generation_config: {
       transcription_config: {
         mode: options.speechGeminiMode ?? "verbatim",
-        ...(locale ? { language_codes: [`${locale.language}-${locale.region}`] } : {}),
+        ...(languageCode ? { language_codes: [languageCode] } : {}),
         custom_vocabulary: speechRecognitionWords(
           options.speechHints,
           options.speechCustomWords.map(({ term }) => term),

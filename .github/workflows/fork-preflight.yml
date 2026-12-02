@@ -1,0 +1,82 @@
+name: Fork preflight
+
+on:
+  push:
+    branches:
+      - fork/patches-5305
+
+concurrency:
+  group: fork-preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: pingdotgg/t3code
+  NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$'
+
+jobs:
+  preflight:
+    if: github.repository == 'vibhor1102/t3code'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout fork patch stack
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Verify linear patch history
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          git fetch --no-tags --filter=blob:none upstream main
+          patch_head=$(git rev-parse HEAD)
+          patch_base=$(git merge-base "$patch_head" upstream/main)
+          test -n "$patch_base"
+          test "$patch_base" != "$patch_head"
+          if [[ -n "$(git rev-list --merges "$patch_base..$patch_head")" ]]; then
+            echo "fork/patches-5305 must have a linear history above $patch_base" >&2
+            exit 1
+          fi
+          {
+            echo "PATCH_BASE=$patch_base"
+            echo "PATCH_HEAD=$patch_head"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Vite+
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Format and lint patch diff
+        run: |
+          set -euo pipefail
+          mapfile -t changed_files < <(git diff --name-only --diff-filter=ACMR "$PATCH_BASE..$PATCH_HEAD")
+          if [[ ${#changed_files[@]} -eq 0 ]]; then
+            echo "No changed files in patch stack"
+            exit 0
+          fi
+          vp fmt --check "${changed_files[@]}"
+          vp lint "${changed_files[@]}"
+
+      - name: Dry-run cherry-pick onto latest upstream nightly tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest_tag=$(
+            gh api "repos/$UPSTREAM_REPO/releases?per_page=30" |
+              jq -er --arg pattern "$NIGHTLY_PATTERN" '
+                [.[] | select(.prerelease and (.draft | not) and (.tag_name | test($pattern)))][0].tag_name
+              '
+          )
+          echo "Testing cherry-pick onto $latest_tag"
+          git fetch --no-tags --filter=blob:none upstream "refs/tags/$latest_tag:refs/tags/$latest_tag"
+          git checkout --detach "refs/tags/$latest_tag"
+          git -c user.name="T3 Fork Preflight" -c user.email="actions@users.noreply.github.com" \
+            cherry-pick --empty=drop "$PATCH_BASE..$PATCH_HEAD"

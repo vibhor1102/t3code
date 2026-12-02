@@ -183,6 +183,26 @@ it.effect("uses Gemini inline audio and returns only completed model output", ()
       provider: "gemini",
       reason: "rate-limit",
     });
+
+    upstream.mockResolvedValueOnce(
+      Response.json({
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "text", text: "Fallback ok." }] }],
+      }),
+    );
+    expect(
+      yield* service
+        .transcribe("gemini", pcm, {
+          ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          speechLanguage: "not-a-valid-locale!!!",
+          speechGeminiMode: "verbatim",
+        })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+    ).toBe("Fallback ok.");
+    const fallbackRequest = JSON.parse(String(upstream.mock.calls.at(-1)?.[1]?.body));
+    expect(fallbackRequest.generation_config.transcription_config).not.toHaveProperty(
+      "language_codes",
+    );
   }),
 );
 
