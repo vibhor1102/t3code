@@ -1779,10 +1779,8 @@ export function VoiceSettingsPanel() {
         )}
         {destination.cloudProvider === "gemini" && (
           <SettingsRow
-            title={gt("Gemini transcription mode")}
-            description={gt(
-              "Smart formats the transcript and applies spoken corrections in the same request. Verbatim preserves spoken words and fillers.",
-            )}
+            title={gt`Gemini transcription mode`}
+            description={gt`Smart formats the transcript and applies spoken corrections in the same request. Verbatim preserves spoken words and fillers.`}
             control={
               <Select
                 value={settings.speechGeminiMode}
@@ -1791,9 +1789,9 @@ export function VoiceSettingsPanel() {
                     void updateClientSettings({ speechGeminiMode: value });
                 }}
               >
-                <SelectTrigger size="sm" aria-label={gt("Gemini transcription mode")}>
+                <SelectTrigger size="sm" aria-label={gt`Gemini transcription mode`}>
                   <SelectValue>
-                    {settings.speechGeminiMode === "smart" ? gt("Smart") : gt("Verbatim")}
+                    {settings.speechGeminiMode === "smart" ? gt`Smart` : gt`Verbatim`}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectPopup align="end" alignItemWithTrigger={false}>

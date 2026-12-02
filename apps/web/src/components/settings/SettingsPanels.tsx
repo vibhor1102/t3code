@@ -571,7 +571,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       ? [gt`Resume after usage limits`]
       : []),
     ...(settings.wakeOnUsageLimitReset !== DEFAULT_UNIFIED_SETTINGS.wakeOnUsageLimitReset
-      ? [gt("Wake computer for limit reset")]
+      ? [gt`Wake computer for limit reset`]
       : []),
     ...(settings.snoozeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads
       ? [gt`Snooze until limits reset`]
@@ -2067,9 +2067,7 @@ export function ThreadsSettingsPanel() {
         <SettingsRow
           serverScoped
           {...setting("wake-on-usage-limit-reset")}
-          description={gt(
-            "Wake this computer from sleep shortly before an armed usage limit resets so auto-resume can continue the thread. On Linux, requires passwordless RTC wake permissions.",
-          )}
+          description={gt`Wake this computer from sleep shortly before an armed usage limit resets so auto-resume can continue the thread. On Linux, requires passwordless RTC wake permissions.`}
           settingKeys={["wakeOnUsageLimitReset"]}
           control={
             <ScopedSwitch
@@ -2078,7 +2076,7 @@ export function ThreadsSettingsPanel() {
               onCheckedChange={(checked) =>
                 updateSettings({ wakeOnUsageLimitReset: Boolean(checked) })
               }
-              aria-label={gt("Wake computer for limit reset")}
+              aria-label={gt`Wake computer for limit reset`}
             />
           }
         />
