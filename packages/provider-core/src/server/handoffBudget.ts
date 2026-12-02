@@ -175,6 +175,10 @@ export function historicalMessage(
     case "proposed_plan":
       text = item.markdown;
       break;
+    case "reasoning":
+      if (item.text.trim().length === 0) return null;
+      text = item.text;
+      break;
     default:
       return null;
   }

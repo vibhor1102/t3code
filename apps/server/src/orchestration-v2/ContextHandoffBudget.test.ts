@@ -157,11 +157,20 @@ describe("handoff budget", () => {
       historicalMessage({ ...base, type: "file_change", fileName: "src/a.ts", changes: [] })?.text,
       "File change: src/a.ts",
     );
+    const reasoning = historicalMessage({
+      ...base,
+      type: "reasoning",
+      text: "private reasoning",
+      streaming: false,
+    });
+    assert.equal(reasoning?.role, "assistant");
+    assert.equal(reasoning?.kind, "reasoning");
+    assert.equal(reasoning?.text, "private reasoning");
     assert.isNull(
       historicalMessage({
         ...base,
         type: "reasoning",
-        text: "private reasoning",
+        text: "   ",
         streaming: false,
       }),
     );
