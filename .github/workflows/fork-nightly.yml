@@ -77,9 +77,8 @@ jobs:
           [[ "$RELEASE_TAG" =~ $NIGHTLY_PATTERN ]]
           git init .
           git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
-          # Give the fork fetch a common base so it only needs objects added by the patch stack.
-          git fetch --no-tags --depth=1 upstream \
-            "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG" "$FORK_PATCH_BASE:refs/fork/patch-base"
+          # Fetch blobless history so merge-base can resolve the patch base without downloading all blobs.
+          git fetch --filter=blob:none --no-tags upstream "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
           git sparse-checkout set --no-cone '/*' '!/.repos/'
           git checkout --detach "refs/tags/$RELEASE_TAG"
           {
@@ -94,26 +93,64 @@ jobs:
         run: |
           set -euo pipefail
           git remote add fork "https://github.com/$GITHUB_REPOSITORY.git"
-          # Cherry-pick can request locally merged blobs from a promisor remote on a partial fetch.
-          git fetch --no-tags fork "refs/heads/$FORK_PATCH_BRANCH"
+          git fetch --filter=blob:none --no-tags upstream refs/heads/main
+          upstream_main=$(git rev-parse FETCH_HEAD)
+          git fetch --filter=blob:none --no-tags fork "refs/heads/$FORK_PATCH_BRANCH"
           patch_head=$(git rev-parse FETCH_HEAD)
-          git merge-base --is-ancestor "$FORK_PATCH_BASE" "$patch_head"
-          test -z "$(git rev-list --merges "$FORK_PATCH_BASE..$patch_head")"
-          test "$FORK_PATCH_BASE" != "$patch_head"
+          if ! patch_base=$(git merge-base "$upstream_main" "$patch_head") || [[ -z "$patch_base" ]]; then
+            patch_base="$FORK_PATCH_BASE"
+            git fetch --filter=blob:none --no-tags upstream "$patch_base"
+          fi
+          git merge-base --is-ancestor "$patch_base" "$patch_head"
+          test -z "$(git rev-list --merges "$patch_base..$patch_head")"
+          test "$patch_base" != "$patch_head"
           git -c user.name="T3 Fork Nightly" -c user.email="actions@users.noreply.github.com" \
-            cherry-pick --empty=drop "$FORK_PATCH_BASE..$patch_head"
-          echo "FORK_PATCH_COMMIT=$patch_head" >> "$GITHUB_ENV"
+            cherry-pick --empty=drop "$patch_base..$patch_head"
+          {
+            echo "FORK_PATCH_BASE_RESOLVED=$patch_base"
+            echo "FORK_PATCH_COMMIT=$patch_head"
+          } >> "$GITHUB_ENV"
 
       - name: Set up workspace dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
 
+      - name: Cache Electron download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/electron
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
+          restore-keys: |
+            electron-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache electron-builder
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/electron-builder
+          key: electron-builder-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron-builder@*/node_modules/electron-builder/package.json') }}
+          restore-keys: |
+            electron-builder-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Rust dependencies and native targets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/resource-monitor/target/
+            native/kde-snap-shot/target/
+            native/hyprland-snap-shot/target/
+          key: rust-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+          restore-keys: |
+            rust-nightly-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Linux build and smoke-test dependencies
         run: |
@@ -181,7 +218,7 @@ jobs:
               --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
           fi
           jq -n --arg repository "$UPSTREAM_REPO" --arg tag "$UPSTREAM_TAG" --arg commit "$UPSTREAM_COMMIT" \
-            --arg forkBranch "$FORK_PATCH_BRANCH" --arg forkBase "$FORK_PATCH_BASE" --arg forkCommit "$FORK_PATCH_COMMIT" \
+            --arg forkBranch "$FORK_PATCH_BRANCH" --arg forkBase "${FORK_PATCH_BASE_RESOLVED:-$FORK_PATCH_BASE}" --arg forkCommit "$FORK_PATCH_COMMIT" \
             '{repository: $repository, tag: $tag, commit: $commit, forkBranch: $forkBranch, forkBase: $forkBase, forkCommit: $forkCommit}' \
             > "$RUNNER_TEMP/upstream-source.json"
           gh release upload "$RELEASE_TAG" release/T3-Code-Nightly-x86_64.AppImage release/nightly-linux.yml \
