@@ -3,7 +3,7 @@ name: Fork preflight
 on:
   push:
     branches:
-      - fork/patches-5305
+      - fork/patches
 
 concurrency:
   group: fork-preflight-${{ github.ref }}
@@ -42,7 +42,7 @@ jobs:
           test -n "$patch_base"
           test "$patch_base" != "$patch_head"
           if [[ -n "$(git rev-list --merges "$patch_base..$patch_head")" ]]; then
-            echo "fork/patches-5305 must have a linear history above $patch_base" >&2
+            echo "fork/patches must have a linear history above $patch_base" >&2
             exit 1
           fi
           {
@@ -76,7 +76,7 @@ jobs:
               '
           )
           echo "Testing cherry-pick onto $latest_tag"
-          git fetch --no-tags --filter=blob:none upstream "refs/tags/$latest_tag:refs/tags/$latest_tag"
-          git checkout --detach "refs/tags/$latest_tag"
+          git fetch --no-tags --filter=blob:none upstream "refs/tags/$latest_tag"
+          git checkout --detach FETCH_HEAD
           git -c user.name="T3 Fork Preflight" -c user.email="actions@users.noreply.github.com" \
             cherry-pick --empty=drop "$PATCH_BASE..$PATCH_HEAD"
