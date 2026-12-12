@@ -1,14 +1,19 @@
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
@@ -19,9 +24,19 @@ import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import { forkParked } from "../serverActivation.ts";
 import * as Settings from "../serverSettings.ts";
+import * as HostPowerMonitor from "./HostPowerMonitor.ts";
+import * as WakeAlarm from "./WakeAlarm.ts";
 
 // Bridges gaps between back-to-back runs, so a long-idle machine does not sleep mid-queue.
 const RELEASE_GRACE = Duration.seconds(60);
+const DOT_IDLE_GRACE_NANOS = Duration.toNanosUnsafe(Duration.minutes(5));
+
+export class KeepAwake extends Context.Service<
+  KeepAwake,
+  {
+    readonly renewDotIdleGrace: () => Effect.Effect<void>;
+  }
+>()("t3/background/KeepAwake") {}
 
 // Events that can change whether any run or checks-pending watch is holding work.
 const workEvents: ReadonlySet<OrchestrationV2DomainEvent["type"]> = new Set([
@@ -111,6 +126,49 @@ function inhibitorCommand(
   }
 }
 
+const withReleaseGrace = <E, R>(
+  wanted: Stream.Stream<boolean, E, R>,
+  grace: Duration.Input = RELEASE_GRACE,
+) =>
+  wanted.pipe(
+    Stream.changes,
+    Stream.switchMap((on) =>
+      on ? Stream.succeed(true) : Stream.fromEffect(Effect.as(Effect.sleep(grace), false)),
+    ),
+  );
+
+export const makeDotIdleGrace = Effect.gen(function* () {
+  const deadline = yield* SubscriptionRef.make(0n);
+  return {
+    renewDotIdleGrace: Effect.fn("KeepAwake.renewDotIdleGrace")(function* () {
+      const until = (yield* Clock.monotonicTimeNanos) + DOT_IDLE_GRACE_NANOS;
+      yield* SubscriptionRef.update(deadline, (previous) => (previous > until ? previous : until));
+    }),
+    wanted: SubscriptionRef.changes(deadline).pipe(
+      Stream.switchMap((until) =>
+        Stream.unwrap(
+          Effect.map(Clock.monotonicTimeNanos, (now) =>
+            until <= now
+              ? Stream.succeed(false)
+              : Stream.concat(
+                  Stream.succeed(true),
+                  Stream.fromEffect(Effect.as(Effect.sleep(Duration.nanos(until - now)), false)),
+                ),
+          ),
+        ),
+      ),
+      Stream.changes,
+    ),
+  };
+});
+
+const holdInhibitor = <E, R>(wanted: Stream.Stream<boolean, E, R>, hold: Effect.Effect<void>) =>
+  wanted.pipe(
+    Stream.changes,
+    Stream.switchMap((on) => (on ? Stream.fromEffect(hold) : Stream.empty)),
+    Stream.runDrain,
+  );
+
 /**
  * Runs `hold` while `wanted` is true and for `grace` after it turns false; a true inside the
  * grace keeps the same hold. `hold` runs until interrupted.
@@ -119,16 +177,34 @@ export const holdWhileWanted = <E, R>(
   wanted: Stream.Stream<boolean, E, R>,
   hold: Effect.Effect<void>,
   grace: Duration.Input = RELEASE_GRACE,
-) =>
-  wanted.pipe(
-    Stream.changes,
-    Stream.switchMap((on) =>
-      on ? Stream.succeed(true) : Stream.fromEffect(Effect.as(Effect.sleep(grace), false)),
-    ),
-    Stream.changes,
-    Stream.switchMap((on) => (on ? Stream.fromEffect(hold) : Stream.empty)),
-    Stream.runDrain,
+) => holdInhibitor(withReleaseGrace(wanted, grace), hold);
+
+export const holdWithDotIdleGrace = Effect.fn("KeepAwake.holdWithDotIdleGrace")(function* <E, R>(
+  preferences: Stream.Stream<{ readonly keepAwake: boolean; readonly wakeOnReset: boolean }>,
+  activity: Stream.Stream<{ readonly busy: boolean; readonly wakeHold: boolean }, E, R>,
+  dotGrace: Stream.Stream<boolean>,
+  hold: Effect.Effect<void>,
+) {
+  const enabled = yield* Stream.share(preferences, { capacity: 1, replay: 1 });
+  const baseWanted = Stream.zipLatestWith(
+    enabled,
+    activity,
+    (prefs, state) => (prefs.keepAwake && state.busy) || (prefs.wakeOnReset && state.wakeHold),
   );
+  const dotWanted = Stream.zipLatestWith(
+    enabled,
+    dotGrace,
+    (prefs, active) => prefs.keepAwake && active,
+  );
+  yield* holdInhibitor(
+    Stream.zipLatestWith(
+      Stream.concat(Stream.succeed(false), withReleaseGrace(baseWanted)),
+      dotWanted,
+      (base, dot) => base || dot,
+    ),
+    hold,
+  );
+});
 
 // Reads, the event subscription and the inhibitor retry until they succeed; the cap keeps a
 // host without an inhibitor (e.g. no logind) from retrying and warning constantly.
@@ -189,7 +265,8 @@ export const hasActiveWork = Effect.gen(function* () {
   return rows[0]?.active === 1;
 });
 
-export const layer = Layer.effectDiscard(
+export const layer = Layer.effect(
+  KeepAwake,
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;
     const fileSystem = yield* FileSystem.FileSystem;
@@ -201,47 +278,100 @@ export const layer = Layer.effectDiscard(
         Effect.orElseSucceed(() => false),
       ));
     const command = inhibitorCommand(platform, process.pid, isWsl, yield* HostProcess.Environment);
-    if (command === undefined) return;
+    if (command === undefined) {
+      return KeepAwake.of({
+        renewDotIdleGrace: Effect.fn("KeepAwake.renewDotIdleGrace")(() => Effect.void),
+      });
+    }
+    const dotGrace = yield* makeDotIdleGrace;
     const settings = yield* Settings.ServerSettingsService;
     const events = yield* OrchestrationEventStore.OrchestrationEventStore;
     const sql = yield* SqlClient.SqlClient;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const hostPower = yield* Effect.serviceOption(HostPowerMonitor.HostPowerMonitor);
 
     const hasWork = hasActiveWork.pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
       retryWithBackoff("keep-awake could not read active work"),
     );
+    const hasPendingWakeHold = Effect.gen(function* () {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const wakeAtMs = yield* WakeAlarm.queryNextArmedLimitWakeAt(sql, nowMs);
+      return WakeAlarm.isWithinWakeHoldWindow(wakeAtMs, nowMs);
+    }).pipe(Effect.orElseSucceed(() => false));
+    const wakeHoldEnabledRef = Ref.makeUnsafe(false);
     // Read the cursor before the snapshot so a run changing in between is replayed, not missed.
-    const active = Stream.unwrap(
+    const eventStream = Stream.unwrap(
       events.latestApplicationSequence.pipe(
         retryWithBackoff("keep-awake could not read the event cursor"),
         Effect.map((afterSequence) =>
           Stream.concat(
             Stream.succeed(undefined),
-            events
-              .streamApplicationEvents({ afterSequence })
-              .pipe(
-                Stream.filter((stored) => "event" in stored && workEvents.has(stored.event.type)),
+            events.streamApplicationEvents({ afterSequence }).pipe(
+              Stream.filter(
+                (stored) =>
+                  "event" in stored &&
+                  (workEvents.has(stored.event.type) ||
+                    stored.event.type.startsWith("thread.") ||
+                    stored.event.type === "turn-item.updated"),
               ),
+              Stream.as(undefined),
+            ),
           ),
         ),
       ),
     ).pipe(
-      Stream.mapEffect(() => hasWork),
       // A failed subscription resubscribes, which re-reads the cursor and the snapshot.
       Stream.tapCause((cause) => Effect.logWarning("keep-awake event stream failed", { cause })),
       Stream.retry(backoff),
+    );
+    const resumeStream = Option.match(hostPower, {
+      onNone: () => Stream.empty,
+      onSome: (monitor) =>
+        monitor.streamChanges.pipe(
+          Stream.filter((snapshot) => !snapshot.suspended),
+          Stream.as(undefined),
+        ),
+    });
+    const wakePollStream = Stream.tick("5 seconds").pipe(
+      Stream.filterEffect(() => Ref.get(wakeHoldEnabledRef)),
+      Stream.as(undefined),
+    );
+    const activityState = Stream.mergeAll([eventStream, resumeStream, wakePollStream], {
+      concurrency: "unbounded",
+    }).pipe(
+      Stream.mapEffect(() =>
+        Effect.all({
+          busy: hasWork,
+          wakeHold: Ref.get(wakeHoldEnabledRef).pipe(
+            Effect.flatMap((wakeEnabled) =>
+              wakeEnabled ? hasPendingWakeHold : Effect.succeed(false),
+            ),
+          ),
+        }),
+      ),
     );
     const enabled = Stream.unwrap(
       Effect.gen(function* () {
         const changes = yield* settings.subscribeChanges;
         const current = yield* settings.getSettings.pipe(
-          Effect.map((value) => value.keepAwakeWhileAgentsWork),
-          Effect.orElseSucceed(() => true),
+          Effect.map((value) => ({
+            keepAwake: value.keepAwakeWhileAgentsWork,
+            wakeOnReset: value.wakeOnUsageLimitReset,
+          })),
+          Effect.orElseSucceed(() => ({ keepAwake: true, wakeOnReset: false })),
         );
+        yield* Ref.set(wakeHoldEnabledRef, current.wakeOnReset);
         return Stream.concat(
           Stream.succeed(current),
-          Stream.map(changes, (value) => value.keepAwakeWhileAgentsWork),
+          Stream.mapEffect(changes, (value) =>
+            Ref.set(wakeHoldEnabledRef, value.wakeOnUsageLimitReset).pipe(
+              Effect.as({
+                keepAwake: value.keepAwakeWhileAgentsWork,
+                wakeOnReset: value.wakeOnUsageLimitReset,
+              }),
+            ),
+          ),
         );
       }),
     );
@@ -288,10 +418,10 @@ export const layer = Layer.effectDiscard(
     );
 
     yield* forkParked(
-      holdWhileWanted(
-        Stream.zipLatestWith(enabled, active, (on, busy) => on && busy),
-        hold,
-      ).pipe(Effect.catchCause((cause) => Effect.logWarning("keep-awake stopped", { cause }))),
+      holdWithDotIdleGrace(enabled, activityState, dotGrace.wanted, hold).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("keep-awake stopped", { cause })),
+      ),
     );
+    return dotGrace;
   }),
 );

@@ -20,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { McpSchema, McpServer } from "effect/ai";
 import {
   HttpBody,
   HttpClient,
@@ -30,6 +31,7 @@ import {
 } from "effect/http";
 
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as KeepAwake from "../background/KeepAwake.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -155,8 +157,16 @@ const serveWith = Effect.fnUntraced(function* (settings: { readonly workflowsEna
         : HttpServerResponse.text(answer.body ?? "", { status: answer.status });
     }, Effect.orDie),
   );
+  const probeTool = McpServer.toolSource({
+    list: Effect.succeed([]),
+    owns: (name) => name === "test_probe",
+    call: () => Effect.succeed(new McpSchema.CallToolResult({ content: [] })),
+  });
+  const mcp = McpHttpServer.layerMcpTransport(
+    Layer.merge(McpHttpServer.layerMilestoneEvents, probeTool),
+  );
   yield* HttpRouter.serve(
-    Layer.merge(McpHttpServer.layerMcpTransport(McpHttpServer.layerMilestoneEvents), receiver).pipe(
+    Layer.merge(mcp, receiver).pipe(
       Layer.provide(
         ConfigProvider.layer(
           ConfigProvider.fromEnv({
@@ -274,6 +284,7 @@ const serveWith = Effect.fnUntraced(function* (settings: { readonly workflowsEna
     return { verification, response: yield* Fiber.join(pending) };
   });
   return {
+    http,
     post,
     call,
     poll,
@@ -585,5 +596,85 @@ it.effect("ends a webhook subscription with terminated when the client's session
     expect(terminated.headers["webhook-id"]).toMatch(/^msg_terminated_/);
     expect(terminated.body).toMatchObject({ type: "terminated", error: { code: -32024 } });
     yield* answer(terminated, 200);
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
+
+it.effect("renews for authenticated MCP activity and dispatched completions", () =>
+  Effect.gen(function* () {
+    const renewals = yield* Queue.unbounded<void>();
+    const keepAwakeLayer = Layer.succeed(KeepAwake.KeepAwake, {
+      renewDotIdleGrace: () => Queue.offer(renewals, undefined).pipe(Effect.asVoid),
+    });
+    const hub = yield* MilestoneHub.MilestoneHub;
+    const { http, call, poll, stream, subscribe, deliveries, answer } = yield* serve.pipe(
+      Effect.provide(keepAwakeLayer),
+    );
+
+    const initialize = (token?: string) =>
+      http.post("/mcp", {
+        headers: {
+          accept: "application/json, text/event-stream",
+          ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+        },
+        body: HttpBody.text(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "probe", version: "1.0.0" },
+            },
+          }),
+          "application/json",
+        ),
+      });
+    expect((yield* initialize()).status).toBe(401);
+    expect((yield* initialize(hostToken)).status).toBe(200);
+    expect((yield* initialize(threadToken)).status).toBe(200);
+    yield* call("ping");
+    const tool = { name: "test_probe", arguments: {} };
+    expect((yield* call("tools/call", tool, { token: hostToken })).result).toBeDefined();
+    expect((yield* call("tools/call", { ...tool, name: "unknown" })).error).toBeDefined();
+
+    const bootstrap = yield* poll({ cursor: null });
+    yield* hub.publish(settled("unsubscribed"));
+    const backlog = yield* poll({ cursor: bootstrap.cursor });
+    expect(backlog.ids).toEqual(["unsubscribed"]);
+    const live = yield* stream({ cursor: backlog.cursor, heartbeatMs: 5_000 });
+    expect(yield* Queue.take(live)).toMatchObject({ method: "notifications/events/active" });
+    yield* TestClock.adjust("5 seconds");
+    expect(yield* Queue.take(live)).toMatchObject({ method: "notifications/events/heartbeat" });
+    expect(yield* Queue.size(renewals)).toBe(0);
+
+    const connected = yield* initialize(clientToken);
+    expect((yield* connected.json) as JsonRpcResponse).toMatchObject({
+      result: { protocolVersion: "2025-06-18" },
+    });
+    expect(yield* Queue.size(renewals)).toBe(1);
+    expect((yield* call("tools/call", tool)).result).toBeDefined();
+    expect(yield* Queue.size(renewals)).toBe(2);
+
+    yield* hub.publish(settled("streamed"));
+    expect(yield* Queue.take(live)).toMatchObject({
+      method: "notifications/events/event",
+      params: { data: { id: "streamed" } },
+    });
+    expect(yield* Queue.size(renewals)).toBe(3);
+
+    const { response } = yield* subscribe();
+    expect(response.result?.id).toMatch(/^sub_/);
+    expect(yield* Queue.size(renewals)).toBe(3);
+    yield* hub.publish(settled("webhook"));
+    expect(yield* Queue.take(live)).toMatchObject({
+      method: "notifications/events/event",
+      params: { data: { id: "webhook" } },
+    });
+    const delivery = yield* Queue.take(deliveries);
+    expect(delivery.body).toMatchObject({ data: { id: "webhook" } });
+    expect(yield* Queue.size(renewals)).toBe(4);
+    yield* answer(delivery, 200);
+    yield* Queue.takeN(renewals, 5);
   }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
