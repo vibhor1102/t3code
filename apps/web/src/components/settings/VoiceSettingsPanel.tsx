@@ -1456,11 +1456,17 @@ export function VoiceSettingsPanel() {
     )
     .map((environment) => ({
       environment,
-      choices: CloudSpeechProvider.literals.map((provider) => ({
-        environment,
-        provider,
-        value: JSON.stringify(["cloud", environment.environmentId, provider]),
-      })),
+      choices: CloudSpeechProvider.literals
+        .filter(
+          (provider) =>
+            provider !== "gemini" ||
+            environment.serverConfig?.environment.capabilities.geminiVoiceTranscription,
+        )
+        .map((provider) => ({
+          environment,
+          provider,
+          value: JSON.stringify(["cloud", environment.environmentId, provider]),
+        })),
     }));
   const cloudChoices = cloudGroups.flatMap((group) => group.choices);
   const destinationValue = destination.device

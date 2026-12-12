@@ -67,6 +67,7 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
         xai: provider !== "elevenlabs",
         openrouter: false,
         elevenlabs: provider === "elevenlabs",
+        gemini: false,
       });
       yield* Effect.flip(transcribe(new Uint8Array(3)));
       expect(upstream).not.toHaveBeenCalled();
@@ -215,6 +216,102 @@ it.effect("splits CJK replies into pieces of at most 1,000 characters", () =>
     );
     expect(inputs.length).toBeGreaterThan(1);
     expect(inputs.every((input) => input.length <= 1000)).toBe(true);
+  }),
+);
+
+it.effect("uses Gemini inline audio and returns only completed model output", () =>
+  Effect.gen(function* () {
+    const upstream = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        status: "completed",
+        steps: [
+          { type: "thought", content: [{ type: "text", text: "Private reasoning" }] },
+          { type: "model_output", content: [{ type: "text", text: "Use T3 Code. " }] },
+          { type: "model_output", content: [{ type: "text", text: "Keep the draft." }] },
+        ],
+      }),
+    );
+    const service = yield* CloudSpeech.CloudSpeech.pipe(
+      Effect.provide(
+        CloudSpeech.layer.pipe(
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+          Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+        ),
+      ),
+    );
+    yield* service.setKey("gemini", Redacted.make("gemini-test-key"));
+    const pcm = new Uint8Array(new Float32Array([0, 0.5]).buffer);
+    const transcribe = () =>
+      service
+        .transcribe("gemini", pcm, {
+          ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          speechLanguage: "en",
+          speechHints: ["T3 Code"],
+        })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
+
+    expect(yield* transcribe()).toBe("Use T3 Code. Keep the draft.");
+    const [url, init] = upstream.mock.calls[0]!;
+    expect(String(url)).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
+    expect(new Headers(init?.headers).get("x-goog-api-key")).toBe("gemini-test-key");
+    expect(new Headers(init?.headers).has("authorization")).toBe(false);
+    expect(init?.redirect).toBe("error");
+    const request = JSON.parse(String(init?.body));
+    expect(request).toMatchObject({
+      model: "gemini-transcribe-1",
+      store: false,
+      input: [{ type: "audio", mime_type: "audio/wav" }],
+      generation_config: {
+        transcription_config: {
+          language_codes: ["en-US"],
+          custom_vocabulary: ["T3 Code"],
+        },
+      },
+    });
+    expect(Buffer.from(request.input[0].data, "base64").subarray(0, 4).toString()).toBe("RIFF");
+
+    upstream.mockResolvedValueOnce(
+      Response.json({
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "text", text: "Um, yes." }] }],
+      }),
+    );
+    expect(yield* transcribe()).toBe("Um, yes.");
+    upstream.mockResolvedValueOnce(
+      Response.json({
+        status: "failed",
+        steps: [{ type: "model_output", content: [{ type: "text", text: "Partial" }] }],
+      }),
+    );
+    expect(yield* Effect.flip(transcribe())).toMatchObject({
+      provider: "gemini",
+      reason: "unavailable",
+    });
+    upstream.mockResolvedValueOnce(new Response(null, { status: 429 }));
+    expect(yield* Effect.flip(transcribe())).toMatchObject({
+      provider: "gemini",
+      reason: "rate-limit",
+    });
+
+    upstream.mockResolvedValueOnce(
+      Response.json({
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "text", text: "Fallback ok." }] }],
+      }),
+    );
+    expect(
+      yield* service
+        .transcribe("gemini", pcm, {
+          ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          speechLanguage: "not-a-valid-locale!!!",
+        })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+    ).toBe("Fallback ok.");
+    const fallbackRequest = JSON.parse(String(upstream.mock.calls.at(-1)?.[1]?.body));
+    expect(fallbackRequest.generation_config.transcription_config).not.toHaveProperty(
+      "language_codes",
+    );
   }),
 );
 
