@@ -171,6 +171,7 @@ export function AutoSettleSettingsRows(props: {
   const writeToAll = (
     patch: Partial<AutoSettleSettings> & {
       autoResumeLimitedThreads?: boolean;
+      wakeOnUsageLimitReset?: boolean;
       snoozeLimitedThreads?: boolean;
       sidebarAutoSettleKeepPullRequests?: boolean;
     },
@@ -209,6 +210,7 @@ export function AutoSettleSettingsRows(props: {
   const switchRow = (
     key:
       | "autoResumeLimitedThreads"
+      | "wakeOnUsageLimitReset"
       | "snoozeLimitedThreads"
       | "sidebarAutoSettleOnMerge"
       | "sidebarAutoSettleKeepPullRequests",
@@ -242,6 +244,12 @@ export function AutoSettleSettingsRows(props: {
             "clock",
             gt`Resume threads`,
             gt`When their limits reset`,
+          )}
+          {switchRow(
+            "wakeOnUsageLimitReset",
+            "clock",
+            gt`Wake computer`,
+            gt`Before a usage limit resets`,
           )}
           {switchRow(
             "snoozeLimitedThreads",

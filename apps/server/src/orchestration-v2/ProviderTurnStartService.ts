@@ -1450,6 +1450,8 @@ export const layer: Layer.Layer<
       }
       const manualResume =
         run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
+      const usageLimitResume =
+        run.usageLimitContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
       const resumeSource = manualResume
         ? unsentManualContinuationSource(run, projection)
         : undefined;
@@ -3813,7 +3815,9 @@ export const layer: Layer.Layer<
           // A resume has no text of its own; any other start may have steers joined to it.
           const ownText = turnInput.resume ? userText : turnInput.message.text;
           const requestText =
-            turnInput.resume && prompted && ownText === "" ? RESUME_PROMPT : ownText;
+            ((turnInput.resume && prompted) || usageLimitResume) && ownText === ""
+              ? RESUME_PROMPT
+              : ownText;
           const text = slashCommand ? ownText : withInlineContext(context, requestText);
           let ranBareCommand = false;
           // A command may ignore its arguments, so anything added to the user's words (a file, a
@@ -4136,7 +4140,9 @@ export const layer: Layer.Layer<
           subagent.providerThreadId === null ? [] : [subagent.providerThreadId],
         ),
         providerTurnOrdinal: nextProviderTurnOrdinal(projection, providerThread.id, attempt.id),
-        resume: manualResume && unsentResumeMessage === undefined,
+        resume:
+          (manualResume || (usageLimitResume && session.resumeTurn !== undefined)) &&
+          unsentResumeMessage === undefined,
         nativeThreadHasTurns:
           acceptedAttempts.some(
             (source) =>
@@ -4167,7 +4173,10 @@ export const layer: Layer.Layer<
           : { onPromptAccepted: settleJoinedSteers(run, prompt.steers) }),
         message: {
           messageId: message.id,
-          text: prompt.promptText,
+          text:
+            usageLimitResume && session.resumeTurn === undefined && prompt.promptText === ""
+              ? RESUME_PROMPT
+              : prompt.promptText,
           attachments: prompt.attachments,
           ...(carriedSteerMessageIds.length === 0 ? {} : { carriedSteerMessageIds }),
           createdBy: message.createdBy,
