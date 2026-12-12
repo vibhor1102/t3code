@@ -142,6 +142,7 @@ const endpoints = {
   xai: { url: "https://api.x.ai/v1/stt", model: "grok-voice-transcribe-2.0" },
   openrouter: { url: "https://openrouter.ai/api/v1/audio/transcriptions" },
   elevenlabs: { url: "https://api.elevenlabs.io/v1/speech-to-text", model: "scribe_v3" },
+  gemini: { url: "https://generativelanguage.googleapis.com/v1beta/interactions" },
 };
 const ELEVENLABS_API = "https://api.elevenlabs.io";
 // Library voices list every verified language, up to about 28 KB each, so 100 can pass 1 MiB.
@@ -153,7 +154,9 @@ const ELEVENLABS_DEFAULT_VOICE = "JBFqnCBsd6RMkjVDRZzb";
 const authorize = (provider: CloudSpeechProvider, key: string) =>
   provider === "elevenlabs"
     ? HttpClientRequest.setHeader("xi-api-key", key)
-    : HttpClientRequest.bearerToken(Redacted.make(key));
+    : provider === "gemini"
+      ? HttpClientRequest.setHeader("x-goog-api-key", key)
+      : HttpClientRequest.bearerToken(Redacted.make(key));
 const OPENROUTER_CATALOG_URL =
   "https://openrouter.ai/api/v1/models?output_modalities=transcription&zdr=true";
 const isApiKey = Schema.is(CloudSpeechApiKey);
@@ -221,6 +224,23 @@ const CLOUD_SYNTHESIS_TEXT_LIMIT = 1000;
 const XAI_SPEECH_RATE = 24_000;
 const SYNTHESIS_STALL_TIMEOUT = "30 seconds";
 
+const GeminiTranscript = Schema.Struct({
+  status: Schema.Literal("completed"),
+  steps: Schema.Array(
+    Schema.Struct({
+      type: Schema.String,
+      content: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            type: Schema.String,
+            text: Schema.optionalKey(Schema.String),
+          }),
+        ),
+      ),
+    }),
+  ),
+});
+
 function elevenLabsAudioBody(audio: File, language: string, options: SpeechTranscriptionOptions) {
   const form = new FormData();
   form.set("model_id", endpoints.elevenlabs.model);
@@ -276,6 +296,45 @@ function openRouterBody(model: string, audio: Uint8Array, language: string, form
     },
     ...(language !== "auto" ? { language } : {}),
     provider: { zdr: true },
+  });
+}
+
+function geminiLanguageCode(language: string): string | null {
+  if (language === "auto") return null;
+  try {
+    const locale = new Intl.Locale(language).maximize();
+    return locale.region ? `${locale.language}-${locale.region}` : locale.language;
+  } catch {
+    return null;
+  }
+}
+
+function geminiBody(
+  audio: Uint8Array,
+  language: string,
+  options: SpeechTranscriptionOptions,
+  format: "wav" | "m4a",
+) {
+  const languageCode = geminiLanguageCode(language);
+  return HttpClientRequest.bodyJsonUnsafe({
+    model: "gemini-transcribe-1",
+    store: false,
+    input: [
+      {
+        type: "audio",
+        mime_type: format === "m4a" ? "audio/mp4" : "audio/wav",
+        data: Buffer.from(audio.buffer, audio.byteOffset, audio.byteLength).toString("base64"),
+      },
+    ],
+    generation_config: {
+      transcription_config: {
+        ...(languageCode ? { language_codes: [languageCode] } : {}),
+        custom_vocabulary: speechRecognitionWords(
+          options.speechHints,
+          options.speechCustomWords.map(({ term }) => term),
+        ),
+      },
+    },
   });
 }
 
@@ -364,12 +423,13 @@ export const layer = Layer.effect(
       (exit) => (Exit.isSuccess(exit) ? "10 minutes" : 0),
     );
     const configured = Effect.fn("CloudSpeech.configured")(function* (warm?: CloudSpeechProvider) {
-      const { openai, xai, openrouter, elevenlabs } = yield* credentials;
+      const { openai, xai, openrouter, elevenlabs, gemini } = yield* credentials;
       const keys: CloudSpeechKeys = {
         openai: Boolean(openai),
         xai: Boolean(xai),
         openrouter: Boolean(openrouter),
         elevenlabs: Boolean(elevenlabs),
+        gemini: Boolean(gemini),
       };
       // Warm the public ZDR catalog while the user records so stopping does not wait on a cold fetch.
       if (warm === "openrouter" && keys.openrouter) {
@@ -848,7 +908,9 @@ export const layer = Layer.effect(
             ? openRouterBody(model!, audio, language, format)
             : provider === "elevenlabs"
               ? elevenLabsAudioBody(file(), language, options)
-              : audioBody(provider, file(), language, options),
+              : provider === "gemini"
+                ? geminiBody(audio, language, options, format)
+                : audioBody(provider, file(), language, options),
         );
         const unavailable = (cause: unknown) =>
           new CloudSpeechError({ provider, reason: "unavailable", cause });
@@ -859,7 +921,12 @@ export const layer = Layer.effect(
             provider,
             reason: current ? "key-changed" : "missing-key",
           });
-        const response = yield* execute(request).pipe(Effect.mapError(unavailable));
+        const send = execute(request);
+        const response = yield* (
+          provider === "gemini"
+            ? send.pipe(Effect.provideService(HttpClient.TracerDisabledWhen, () => true))
+            : send
+        ).pipe(Effect.mapError(unavailable));
         // The error body is read after the deadline below, so it cannot cost the reason.
         if (response.status < 200 || response.status >= 300)
           return {
@@ -873,6 +940,21 @@ export const layer = Layer.effect(
                     ? "model-unavailable"
                     : "unavailable",
           } as const;
+        if (provider === "gemini") {
+          const { steps } = yield* HttpClientResponse.schemaBodyJson(GeminiTranscript)(
+            response,
+          ).pipe(Effect.mapError(unavailable));
+          const text = steps.flatMap(({ type, content }) =>
+            type === "model_output"
+              ? (content ?? []).flatMap((part) =>
+                  part.type === "text" && part.text !== undefined ? [part.text] : [],
+                )
+              : [],
+          );
+          if (text.length === 0)
+            return yield* unavailable(new Error("Gemini transcription returned no output"));
+          return applySpeechAliases(text.join(""), options.speechCustomWords).trim();
+        }
         const { text } = yield* HttpClientResponse.schemaBodyJson(
           EnvironmentSpeechTranscriptionResult,
         )(response).pipe(Effect.mapError(unavailable));
