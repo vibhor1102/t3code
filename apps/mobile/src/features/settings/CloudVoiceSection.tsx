@@ -251,13 +251,18 @@ export function CloudVoiceSheet({ environment, active, onClose }: Props & { onCl
         </ListSection>
       );
     const saved = keys.value;
+    const providers = CloudSpeechProvider.literals.filter(
+      (provider) =>
+        provider !== "gemini" ||
+        environment.serverConfig?.environment.capabilities.geminiVoiceTranscription,
+    );
     if (!editing)
       return (
         <>
           <ListSection
             footer={gt`Audio is sent through ${{ environment: environment.label }} using its API key.`}
           >
-            {CloudSpeechProvider.literals.map((provider, index) => {
+            {providers.map((provider, index) => {
               const label = CLOUD_SPEECH_LABELS[provider];
               const routed = provider === "openrouter";
               const key = saved[provider];

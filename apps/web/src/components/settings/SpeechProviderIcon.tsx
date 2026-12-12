@@ -5,7 +5,7 @@ import {
   type CloudSpeechProvider,
   type ReadAloudSettings,
 } from "@t3tools/contracts";
-import { CpuIcon, Volume2Icon, VolumeXIcon } from "lucide-react";
+import { AudioLinesIcon, CpuIcon, Volume2Icon, VolumeXIcon } from "lucide-react";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProviderPackageIcon } from "../chat/ProviderPackageIcon";
 
@@ -23,6 +23,7 @@ export function SpeechProviderIcon({
     return <ProviderPackageIcon icon={elevenLabsIcon} aria-hidden className="size-4 shrink-0" />;
   if (provider === "xai")
     return <ProviderPackageIcon icon={xaiIcon} aria-hidden className="size-4 shrink-0" />;
+  if (provider === "gemini") return <AudioLinesIcon aria-hidden className="size-4 shrink-0" />;
   return (
     <ProviderInstanceIcon
       driverKind={ProviderDriverKind.make("codex")}
