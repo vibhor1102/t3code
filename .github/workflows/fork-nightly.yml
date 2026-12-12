@@ -272,8 +272,70 @@ jobs:
                 and (.assets | any(.name == "nightly-linux.yml"))
                 and (.assets | any(.name == "T3-Code-Nightly-x86_64.AppImage")))]
               | sort_by(.tag_name | [scan("[0-9]+") | tonumber])
-              | last | if . then {tag_name, name, body} else empty end
-            ' > nightly.json
+              | map({tag_name, name, body: (.body // "")})
+            ' > builds.json
+          # Reconcile after parallel builds settle: only actual gaps need combined notes.
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          def version(tag):
+              return tuple(map(int, re.findall(r'\d+', tag)))
+
+          repo = os.environ['UPSTREAM_REPO']
+          pattern = re.compile(os.environ['NIGHTLY_PATTERN'])
+          builds = json.loads(Path('builds.json').read_text())
+          # Include the previous matrix (up to 12) so late summaries and retries are reflected.
+          regular = [b for b in builds if pattern.fullmatch(b['tag_name'])][-14:]
+          upstream = {}
+          if len(regular) >= 2:
+              floor = version(regular[0]['tag_name'])
+              page = 1
+              while True:
+                  rows = json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/releases?per_page=100&page={page}']))
+                  for row in rows:
+                      tag = row['tag_name']
+                      if pattern.fullmatch(tag) and row['prerelease'] and not row['draft']:
+                          upstream[tag] = row['body'] or ''
+                  if len(rows) < 100 or any(version(t) <= floor for t in upstream):
+                      break
+                  page += 1
+
+          marker = '<!-- fork-nightly-rollup -->'
+          for previous, build in zip(regular, regular[1:]):
+              start, end = previous['tag_name'], build['tag_name']
+              if version(end) < version('v0.1.16-nightly.20261212.6093') or start not in upstream or end not in upstream:
+                  continue
+              tags = sorted((t for t in upstream if version(start) < version(t) <= version(end)), key=version, reverse=True)
+              if len(tags) == 1 and marker not in build['body']:
+                  continue
+              body = upstream[end]
+              if len(tags) > 1:
+                  highlights, links = [], []
+                  for tag in tags:
+                      links.append(f'- [{tag}](https://github.com/{repo}/releases/tag/{tag})')
+                      summary = upstream[tag].split('<details>', 1)[0]
+                      for line in summary.splitlines():
+                          line = line.strip()
+                          if not line or '/compare/' in line or line.startswith(('**v', '#', '<!--')):
+                              continue
+                          highlights.append(f'- **{tag.rsplit(".", 1)[1]}** · ' + line.removeprefix('- '))
+                  # Desktop reads all bullets before the first Full changelog block.
+                  footer = '\n\n<details>\n<summary>Full changelog</summary>\n\n' + '\n'.join(links) + '\n\n</details>\n' + marker
+                  lines = [f'**{end}** · {len(tags)} nightlies since {start}', '']
+                  for item in highlights:
+                      if len('\n'.join(lines)) + len(item) + len(footer) > 60000:
+                          lines.append('- More changes in the linked upstream release notes.')
+                          break
+                      lines.append(item)
+                  body = '\n'.join(lines) + footer
+              if body != build['body']:
+                  Path('rollup.md').write_text(body)
+                  subprocess.run(['gh', 'release', 'edit', end, '--notes-file', 'rollup.md'], check=True)
+                  build['body'] = body
+          if builds:
+              Path('nightly.json').write_text(json.dumps(builds[-1], ensure_ascii=False))
+          PY
           [[ -s nightly.json ]] || exit 0
           if ! gh release view update-feed >/dev/null 2>&1; then
             gh release create update-feed --target "$GITHUB_SHA" --prerelease --latest=false \
