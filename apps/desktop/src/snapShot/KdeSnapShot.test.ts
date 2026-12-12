@@ -13,7 +13,7 @@ vi.mock("electron", () => ({
     createFromBuffer: () => ({ isEmpty: () => false, getSize: () => ({ width: 2, height: 1 }) }),
   },
 }));
-import { KdeCaptureSetup, captureKdeWindow } from "./KdeSnapShot.ts";
+import { KDE_CAPTURE_EXECUTABLE, KdeCaptureSetup, captureKdeWindow } from "./KdeSnapShot.ts";
 
 let directory: string;
 let paths: { bundle: string; dataHome: string };
@@ -78,15 +78,25 @@ it("does not mistake installed files for KDE authorization, or fall back to a pi
   expect(execute.mock.calls.some(([, args]) => args[0] === "capture")).toBe(false);
 });
 
-it("detects a bundled update, updates explicitly, and removes only capture's registration", async () => {
+it("refreshes an installed helper on capture and removes only its own registration", async () => {
   await setup.perform("install-kde-helper");
   const unrelated = NodePath.join(paths.dataHome, "applications", "another-app.desktop");
   await NodeFSP.writeFile(unrelated, "keep me");
   await NodeFSP.writeFile(paths.bundle, "updated helper");
   expect((await setup.state()).status).toBe("update-required");
-  await setup.perform("install-kde-helper");
+  const capture = await captureKdeWindow(paths);
+  expect(capture.png).toEqual(png);
+  capture.feedback?.close();
+  expect(
+    await NodeFSP.readFile(
+      NodePath.join(paths.dataHome, "t3code", "kde-capture", KDE_CAPTURE_EXECUTABLE),
+      "utf8",
+    ),
+  ).toBe("updated helper");
   expect((await setup.state()).status).toBe("ready");
   await setup.perform("remove-kde-helper");
+  expect((await setup.state()).status).toBe("not-installed");
+  await expect(captureKdeWindow(paths)).rejects.toThrow("Settings → SnapShots");
   expect((await setup.state()).status).toBe("not-installed");
   expect(await NodeFSP.readFile(unrelated, "utf8")).toBe("keep me");
 });
