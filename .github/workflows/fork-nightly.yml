@@ -20,9 +20,9 @@ permissions:
 
 env:
   UPSTREAM_REPO: pingdotgg/t3code
-  FIRST_PUBLISHED_AT: "2026-11-23T02:49:26Z"
+  FIRST_PUBLISHED_AT: "2026-12-12T03:35:28Z"
   FORK_PATCH_BRANCH: fork/patches
-  FORK_PATCH_BASE: 909351f92e9a6ef8d01887972774967db4c98165
+  FORK_PATCH_BASE: 59f7df5494f471b0fba3736fc6e430faba11d50c
   NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$'
   FORK_NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+(\.[0-9]+)?$'
 
@@ -58,7 +58,7 @@ jobs:
             exit 0
           fi
 
-          # Walk back to the first mirrored nightly so a missed run does not skip a release.
+          # Walk back to the patch stack base so a missed run does not skip a compatible release.
           for ((page = 1; ; page++)); do
             releases=$(gh api "repos/$UPSTREAM_REPO/releases?per_page=100&page=$page")
             jq -c --arg pattern "$NIGHTLY_PATTERN" --arg since "$FIRST_PUBLISHED_AT" '
