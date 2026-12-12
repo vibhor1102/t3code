@@ -8,8 +8,13 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { UsageLimitSourceSnapshot } from "@t3tools/contracts/providerUsageLimits";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
@@ -27,14 +32,17 @@ import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
   makeRun,
@@ -441,9 +449,234 @@ describe("limitRecoveryCommand arming", () => {
             childAfter.messages.flatMap((message) =>
               message.role === "user" ? [message.text] : [],
             ),
-            resumed ? ["Review the change", "Continue where you left off."] : ["Review the change"],
+            resumed ? ["Review the change", ""] : ["Review the change"],
           );
         }).pipe(Effect.provide(layerTest));
+      }),
+  );
+});
+
+describe("UsageLimitRecoveryWorker post-wake network wait", () => {
+  it.effect("waits for network readiness shortly after reset, then dispatches once ready", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      let ready = false;
+      const dispatched: Array<string> = [];
+      const candidate = {
+        ...failedThread(HOUR_MS, -5_000),
+        latestRunModel: "gpt-5.4",
+        limitRecovery: {
+          runId: RunId.make("run:limited"),
+          resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 5_000)),
+          autoResume: true,
+          snooze: false,
+        },
+      };
+      const layer = Layer.effectDiscard(
+        Effect.gen(function* () {
+          const sweep = yield* UsageLimitRecoveryWorker.makeSweep(Effect.sync(() => ready));
+          const scheduler = yield* Scheduler.Scheduler;
+          yield* scheduler.register("usage-limit-recovery", sweep());
+        }),
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getLimitRecoveryWakeAt: () => Effect.succeed(nowMs + 5_000),
+            }),
+            // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command.type);
+                }) as never,
+            }),
+            // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.empty,
+            }),
+            // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({
+                autoResumeLimitedThreads: true,
+                wakeOnUsageLimitReset: true,
+                snoozeLimitedThreads: false,
+              } as never),
+              streamChanges: Stream.never,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("5 seconds");
+        assert.deepEqual(dispatched, []);
+        ready = true;
+        yield* TestClock.adjust("5 seconds");
+        assert.deepEqual(dispatched, ["message.dispatch"]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+});
+
+describe("UsageLimitRecoveryWorker early cliproxy quota restoration", () => {
+  it.effect(
+    "resumes early when hub quota is restored and applies 1-strike guard if it immediately hits usage_limit again",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const resetAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs + 60_000));
+        const instanceId = ProviderInstanceId.make("provider-claude");
+        const baseCandidate = {
+          ...failedThread(5_000, -60_000),
+          latestRunModel: "claude-sonnet-4-6",
+          usageLimitResetAt: resetAt,
+          limitRecovery: {
+            runId: RunId.make("run:limited"),
+            resetAt,
+            autoResume: true,
+            snooze: false,
+          },
+          modelSelection: {
+            instanceId,
+            model: "claude-sonnet-4-6",
+          },
+        };
+        let candidate: typeof baseCandidate | null = baseCandidate;
+        let sources: ReadonlyArray<UsageLimitSourceSnapshot> = [];
+        const sourceChanges = yield* Queue.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>();
+        const dispatched: Array<OrchestrationV2ServerCommand> = [];
+
+        const layer = Layer.effectDiscard(
+          Effect.gen(function* () {
+            const sweep = yield* UsageLimitRecoveryWorker.makeSweep(Effect.succeed(true));
+            const scheduler = yield* Scheduler.Scheduler;
+            yield* scheduler.register("usage-limit-recovery", sweep());
+          }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Scheduler.layer,
+              // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getLimitRecoveryCandidates: () => Effect.succeed(candidate ? [candidate] : []),
+                getLimitRecoveryWakeAt: () => Effect.succeed(nowMs + 60_000),
+              }),
+              // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    dispatched.push(command);
+                    candidate = null;
+                  }) as never,
+              }),
+              // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.empty,
+              }),
+              // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  autoResumeLimitedThreads: true,
+                  wakeOnUsageLimitReset: false,
+                  snoozeLimitedThreads: false,
+                } as never),
+                streamChanges: Stream.never,
+              }),
+              // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([
+                  {
+                    instanceId,
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    auth: { endpoint: "http://hub.test" },
+                  } as never,
+                ]),
+              }),
+              // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.sync(() => sources),
+                streamChanges: Stream.fromQueue(sourceChanges),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // Initial sweep: no fresh hub quota -> does not dispatch early.
+          yield* TestClock.adjust("5 seconds");
+          assert.equal(dispatched.length, 0);
+
+          // Hub poll succeeds with room left -> wakes and dispatches early.
+          sources = [
+            {
+              id: UsageLimitSourceId.make("hub"),
+              kind: "cliproxy",
+              label: "hub",
+              origin: "http://hub.test",
+              checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 5_000)),
+              accounts: [
+                {
+                  id: "account-1",
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  usageLimits: {
+                    checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 5_000)),
+                    windows: [],
+                  },
+                },
+              ],
+            },
+          ];
+          yield* Queue.offer(sourceChanges, sources);
+          yield* TestClock.adjust("5 seconds");
+          assert.equal(dispatched.length, 1);
+          assert.equal(dispatched[0]?.type, "message.dispatch");
+          if (dispatched[0]?.type === "message.dispatch") {
+            assert.equal(dispatched[0].usageLimitQuotaRestored, true);
+          }
+
+          // Simulated resumed run immediately fails again with usage_limit for the same resetAt.
+          candidate = {
+            ...baseCandidate,
+            latestRunId: RunId.make("run:retry-1"),
+            latestRunCompletedAt: DateTime.makeUnsafe(nowMs + 12_000),
+            updatedAt: DateTime.makeUnsafe(nowMs + 12_000),
+            limitRecovery: {
+              runId: RunId.make("run:retry-1"),
+              resetAt,
+              autoResume: true,
+              snooze: false,
+            },
+          };
+          sources = [
+            {
+              ...sources[0]!,
+              checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 15_000)),
+              accounts: [
+                {
+                  ...sources[0]!.accounts[0]!,
+                  usageLimits: {
+                    checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 15_000)),
+                    windows: [],
+                  },
+                },
+              ],
+            },
+          ];
+          yield* Queue.offer(sourceChanges, sources);
+          yield* TestClock.adjust("5 seconds");
+          // 1-strike guard blocks another early resume in this reset window.
+          assert.equal(dispatched.length, 1);
+
+          // Once resetAt passes, normal recovery dispatches without usageLimitQuotaRestored.
+          yield* TestClock.adjust("50 seconds");
+          assert.equal(dispatched.length, 2);
+          if (dispatched[1]?.type === "message.dispatch") {
+            assert.isUndefined(dispatched[1].usageLimitQuotaRestored);
+          }
+        }).pipe(Effect.provide(layer));
       }),
   );
 });
