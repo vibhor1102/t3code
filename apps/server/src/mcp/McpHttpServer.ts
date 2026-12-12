@@ -27,6 +27,7 @@ import * as McpServer from "effect/ai/McpServer";
 import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";
 import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClient from "effect/http/HttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -42,6 +43,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as KeepAwake from "../background/KeepAwake.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
@@ -328,9 +330,74 @@ const withLinkLabel = (
 const FORGE_LOOKUP_WAIT = Duration.seconds(1);
 const FORGE_LOOKUP_WAIT_NANOS = Duration.toNanosUnsafe(FORGE_LOOKUP_WAIT);
 
+// Passive sockets, heartbeats, notifications, and polling must not prevent host sleep.
+const DOT_INTERACTION_METHODS = new Set([
+  "initialize",
+  "tools/call",
+  "resources/read",
+  "prompts/get",
+  "completion/complete",
+]);
+
+const readMcpPostMethod = Effect.fnUntraced(function* (
+  request: HttpServerRequest.HttpServerRequest,
+) {
+  if (request.method !== "POST") return undefined;
+  const message = yield* Effect.orElseSucceed(request.json, () => undefined);
+  return Predicate.isReadonlyObject(message) &&
+    message.jsonrpc === "2.0" &&
+    Predicate.hasProperty(message, "id") &&
+    typeof message.method === "string"
+    ? message.method
+    : undefined;
+});
+
+const decodeMcpJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const mcpTextDecoder = new TextDecoder();
+
+const isTurnCompletion = (value: unknown) =>
+  Predicate.isReadonlyObject(value) &&
+  value.name === "thread.run_settled" &&
+  typeof value.eventId === "string";
+
+const renewOnMcpResponse = Effect.fnUntraced(function* (
+  method: string,
+  response: HttpServerResponse.HttpServerResponse,
+  keepAwake: KeepAwake.KeepAwake["Service"],
+) {
+  const interaction = DOT_INTERACTION_METHODS.has(method);
+  if (!interaction && method !== "events/stream") return response;
+
+  // The MCP transport emits complete JSON-RPC messages, one per SSE data line.
+  const observe = (chunk: Uint8Array) =>
+    Effect.suspend(() => {
+      const renew = mcpTextDecoder
+        .decode(chunk)
+        .split("\n")
+        .some((line) => {
+          const message = Option.getOrUndefined(
+            decodeMcpJson(line.startsWith("data: ") ? line.slice(6) : line),
+          );
+          if (!Predicate.isReadonlyObject(message)) return false;
+          return interaction
+            ? Predicate.hasProperty(message, "result")
+            : message.method === "notifications/events/event" && isTurnCompletion(message.params);
+        });
+      return renew ? keepAwake.renewDotIdleGrace() : Effect.void;
+    });
+  const body = response.body;
+  if (body._tag === "Uint8Array") yield* observe(body.body);
+  if (body._tag !== "Stream") return response;
+  return HttpServerResponse.setBody(
+    response,
+    HttpBody.stream(body.stream.pipe(Stream.tap(observe)), body.contentType, body.contentLength),
+  );
+});
+
 const makeMcpAuthMiddleware = Effect.gen(function* () {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
+  const keepAwake = yield* Effect.serviceOption(KeepAwake.KeepAwake);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimeModeCeiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
   const linksDisabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
@@ -508,6 +575,19 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
       Effect.map(normalizeMcpHttpResponse),
+      Effect.flatMap((response) => {
+        if (admitted.client === undefined || Option.isNone(keepAwake) || response.status !== 200) {
+          return Effect.succeed(response);
+        }
+        const inhibitor = keepAwake.value;
+        return readMcpPostMethod(request).pipe(
+          Effect.flatMap((method) =>
+            method === undefined
+              ? Effect.succeed(response)
+              : renewOnMcpResponse(method, response, inhibitor),
+          ),
+        );
+      }),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
       Effect.map((response) =>
         linkExpiresAt === undefined
@@ -2043,6 +2123,32 @@ const webhookPrincipal = Effect.serviceOption(McpInvocationContext.McpInvocation
   }),
 );
 
+const observeWebhookDelivery = Layer.effect(
+  HttpClient.HttpClient,
+  Effect.gen(function* () {
+    const client = yield* HttpClient.HttpClient;
+    const keepAwake = yield* Effect.serviceOption(KeepAwake.KeepAwake);
+    if (Option.isNone(keepAwake)) return client;
+    return client.pipe(
+      HttpClient.transform((execute, request) =>
+        Effect.tap(execute, (response) => {
+          if (
+            response.status < 200 ||
+            response.status >= 300 ||
+            request.body._tag !== "Uint8Array"
+          ) {
+            return Effect.void;
+          }
+          const message = Option.getOrUndefined(
+            decodeMcpJson(mcpTextDecoder.decode(request.body.body)),
+          );
+          return isTurnCompletion(message) ? keepAwake.value.renewDotIdleGrace() : Effect.void;
+        }),
+      ),
+    );
+  }),
+);
+
 /** Webhooks reach public addresses only, through a client pinned to the address it checked. */
 const layerWebhookTransport = Layer.unwrap(
   Effect.gen(function* () {
@@ -2056,7 +2162,7 @@ const layerWebhookTransport = Layer.unwrap(
             .pipe(Effect.mapError((error) => new McpServer.CallbackRejected(error)));
         }),
       }),
-      transport.layerClient,
+      observeWebhookDelivery.pipe(Layer.provide(transport.layerClient)),
     );
   }).pipe(Effect.orDie),
 );

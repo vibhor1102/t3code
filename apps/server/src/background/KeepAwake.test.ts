@@ -16,9 +16,11 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import * as FfiRs from "ffi-rs";
 
@@ -361,3 +363,65 @@ it.effect("a large unrelated event between work changes does not overflow the wo
     ),
   ),
 );
+
+describe("KeepAwake.holdWithDotIdleGrace", () => {
+  const fixture = Effect.gen(function* () {
+    const preferences = yield* SubscriptionRef.make({ keepAwake: true, wakeOnReset: true });
+    const activity = yield* SubscriptionRef.make({ busy: false, wakeHold: false });
+    const dotGrace = yield* KeepAwake.makeDotIdleGrace;
+    const transitions = yield* Queue.unbounded<"held" | "released">();
+    const hold = Effect.acquireRelease(Queue.offer(transitions, "held"), () =>
+      Queue.offer(transitions, "released"),
+    ).pipe(Effect.andThen(Effect.never), Effect.scoped);
+    yield* KeepAwake.holdWithDotIdleGrace(
+      SubscriptionRef.changes(preferences),
+      SubscriptionRef.changes(activity),
+      dotGrace.wanted,
+      hold,
+    ).pipe(Effect.forkScoped);
+    return { preferences, activity, transitions, renew: dotGrace.renewDotIdleGrace };
+  });
+
+  it.effect("releases exactly five minutes after the latest renewal with one hold", () =>
+    Effect.gen(function* () {
+      const { transitions, renew } = yield* fixture;
+      yield* TestClock.adjust("1 second");
+      expect(yield* Queue.size(transitions)).toBe(0);
+
+      yield* renew();
+      expect(yield* Queue.take(transitions)).toBe("held");
+      yield* TestClock.adjust("3 minutes");
+      yield* renew();
+      yield* TestClock.adjust("299 seconds");
+      expect(yield* Queue.size(transitions)).toBe(0);
+      yield* TestClock.adjust("1 second");
+      expect(yield* Queue.poll(transitions)).toEqual(Option.some("released"));
+      expect(yield* Queue.size(transitions)).toBe(0);
+    }),
+  );
+
+  it.effect("keeps the running-agent and wake holds and gates Dot grace on the setting", () =>
+    Effect.gen(function* () {
+      const { preferences, activity, transitions, renew } = yield* fixture;
+      yield* SubscriptionRef.set(activity, { busy: true, wakeHold: false });
+      expect(yield* Queue.take(transitions)).toBe("held");
+
+      yield* renew();
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* Queue.size(transitions)).toBe(0);
+      yield* SubscriptionRef.set(activity, { busy: false, wakeHold: false });
+      yield* TestClock.adjust("1 minute");
+      expect(yield* Queue.poll(transitions)).toEqual(Option.some("released"));
+
+      yield* SubscriptionRef.set(preferences, { keepAwake: false, wakeOnReset: true });
+      yield* renew();
+      yield* TestClock.adjust("1 second");
+      expect(yield* Queue.size(transitions)).toBe(0);
+      yield* SubscriptionRef.set(activity, { busy: false, wakeHold: true });
+      expect(yield* Queue.take(transitions)).toBe("held");
+      yield* SubscriptionRef.set(activity, { busy: false, wakeHold: false });
+      yield* TestClock.adjust("1 minute");
+      expect(yield* Queue.poll(transitions)).toEqual(Option.some("released"));
+    }),
+  );
+});
