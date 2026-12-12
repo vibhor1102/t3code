@@ -319,7 +319,7 @@ jobs:
                           line = line.strip()
                           if not line or '/compare/' in line or line.startswith(('**v', '#', '<!--')):
                               continue
-                          highlights.append(f'- **{tag.rsplit(".", 1)[1]}** · ' + line.removeprefix('- '))
+                          highlights.append('- ' + line.removeprefix('- '))
                   # Desktop reads all bullets before the first Full changelog block.
                   footer = '\n\n<details>\n<summary>Full changelog</summary>\n\n' + '\n'.join(links) + '\n\n</details>\n' + marker
                   lines = [f'**{end}** · {len(tags)} nightlies since {start}', '']
