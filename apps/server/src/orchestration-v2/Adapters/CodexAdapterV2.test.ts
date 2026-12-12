@@ -12208,6 +12208,75 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
     );
 
+    it.effect("reactivates a usage-limited goal when resumed via resumeTurn", () =>
+      Effect.gen(function* () {
+        const turnStart = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId,
+          codexInput: [],
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+        });
+        const transcript = makeCodexReplayTranscript({
+          scenario: "goal-usage-limit-resume",
+          entries: [
+            ...sessionStart,
+            ...request(3, "turn/start", turnStart, {
+              turn: makeCodexReplayTurn({ id: "goal-resume-turn", status: "inProgress" }),
+            }),
+            notification("turn started", "turn/started", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "goal-resume-turn", status: "inProgress" }),
+            }),
+            ...request(
+              4,
+              "thread/goal/set",
+              { threadId: nativeThreadId, status: "active" },
+              { goal: codexGoal("active", 100) },
+            ),
+            notification("goal active", "thread/goal/updated", {
+              threadId: nativeThreadId,
+              turnId: "goal-resume-turn",
+              goal: codexGoal("active", 100),
+            }),
+            notification("goal complete", "thread/goal/updated", {
+              threadId: nativeThreadId,
+              turnId: "goal-resume-turn",
+              goal: codexGoal("complete", 150),
+            }),
+            notification("turn done", "turn/completed", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "goal-resume-turn", status: "completed" }),
+            }),
+          ],
+        });
+        const harness = yield* makeCodexReplayHarness(transcript);
+        const providerThreadWithLimitedGoal: OrchestrationV2ProviderThread = {
+          ...harness.providerThread,
+          goal: {
+            objective,
+            status: "usage_limited",
+            tokensUsed: 100,
+            timeUsedSeconds: 10,
+          },
+        };
+        const { message: _message, ...resumeInput } = yield* goalTurnInput(
+          { threadId: harness.threadId, providerThread: providerThreadWithLimitedGoal },
+          "",
+        );
+        yield* harness.runtime.resumeTurn!({
+          ...resumeInput,
+          messageId: MessageId.make("goal-usage-limit-resume-msg"),
+        });
+        yield* harness.firstTerminal;
+
+        assert.deepEqual(providerGoals(harness.events), ["active", "complete"]);
+        assert.deepEqual(
+          harness.terminalEvents().map((event) => event.status),
+          ["completed"],
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+    );
+
     // regression: after a server update every active Codex goal stayed paused and agents stopped their child tasks
     it.effect.each([
       { name: "continues an active goal Codex reported on load", goal: "active", late: false },

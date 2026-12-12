@@ -9691,7 +9691,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ) {
                 return yield* activateGoal(turnInput, nativeThreadId, toCodexInput(turnInput));
               }
-              // Not in startNativeTurn: a retry would replay its captured, possibly stale title.
+              const goalStatus =
+                nativeThreadId == null
+                  ? undefined
+                  : (goalsByNativeThread.get(nativeThreadId)?.status ??
+                    turnInput.providerThread.goal?.status);
+              if (nativeThreadId != null && goalStatus === "usage_limited") {
+                return yield* activateGoal(
+                  turnInput,
+                  nativeThreadId,
+                  continuation ? Effect.succeed([]) : toCodexInput(turnInput),
+                );
+              }
+              // Not in startNativeTurn: a capacity retry would replay its captured, possibly stale title.
               if (nativeThreadId != null) {
                 yield* applyThreadName(nativeThreadId, turnInput.appThread.title);
               }

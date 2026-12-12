@@ -811,3 +811,56 @@ it.effect(
     );
   },
 );
+
+it("hubPoolHasAvailableQuota requires a fresh, readable routed account without spent matching windows", () => {
+  const failedAtMs = NOW;
+  const staleHub = hub([{ windows: [] }]);
+  expect(
+    UsageLimitSources.hubPoolHasAvailableQuota(
+      [staleHub],
+      ProviderDriverKind.make("claudeAgent"),
+      "claude-sonnet-4-6",
+      failedAtMs,
+    ),
+  ).toBe(false);
+
+  const freshUnavailable = {
+    ...hub([{ unavailable: true, windows: [] }]),
+    accounts: hub([{ unavailable: true, windows: [] }]).accounts.map((account) => ({
+      ...account,
+      usageLimits: { ...account.usageLimits, checkedAt: at(0.1) },
+    })),
+  };
+  expect(
+    UsageLimitSources.hubPoolHasAvailableQuota(
+      [freshUnavailable],
+      ProviderDriverKind.make("claudeAgent"),
+      "claude-sonnet-4-6",
+      failedAtMs,
+    ),
+  ).toBe(false);
+
+  const freshSpent = {
+    ...hub([{ windows: [spent("seven_day_fable", 5)] }]),
+    accounts: hub([{ windows: [spent("seven_day_fable", 5)] }]).accounts.map((account) => ({
+      ...account,
+      usageLimits: { ...account.usageLimits, checkedAt: at(0.1) },
+    })),
+  };
+  expect(
+    UsageLimitSources.hubPoolHasAvailableQuota(
+      [freshSpent],
+      ProviderDriverKind.make("claudeAgent"),
+      "claude-fable-5-2",
+      failedAtMs,
+    ),
+  ).toBe(false);
+  expect(
+    UsageLimitSources.hubPoolHasAvailableQuota(
+      [freshSpent],
+      ProviderDriverKind.make("claudeAgent"),
+      "claude-sonnet-4-6",
+      failedAtMs,
+    ),
+  ).toBe(true);
+});
