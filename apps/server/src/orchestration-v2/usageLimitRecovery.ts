@@ -9,6 +9,7 @@ export function limitRecoveryCommand(
   autoResume: boolean,
   nowMs: number,
   snooze = false,
+  quotaRestored = false,
 ): OrchestrationV2Command | null {
   if (
     thread.status !== "failed" ||
@@ -46,7 +47,7 @@ export function limitRecoveryCommand(
   }
   if (
     !recovery.autoResume ||
-    resetMs > nowMs ||
+    (!quotaRestored && resetMs > nowMs) ||
     (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
   )
     return null;
@@ -60,7 +61,8 @@ export function limitRecoveryCommand(
     ...(recovery.requestId === undefined
       ? {}
       : { usageLimitRecoveryRequestId: recovery.requestId }),
-    text: "Continue where you left off.",
+    ...(quotaRestored && resetMs > nowMs ? { usageLimitQuotaRestored: true } : {}),
+    text: "",
     attachments: [],
     dispatchMode: { type: "start_immediately" },
     createdBy: "agent",
