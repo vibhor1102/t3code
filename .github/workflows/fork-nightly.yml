@@ -19,6 +19,7 @@ permissions:
   contents: read
 
 env:
+  CONFLICT_CONTEXT: fork/nightly-merge-conflict
   UPSTREAM_REPO: pingdotgg/t3code
   FIRST_PUBLISHED_AT: "2026-12-12T03:35:28Z"
   FORK_PATCH_BRANCH: fork/patches
@@ -28,10 +29,14 @@ env:
 
 jobs:
   discover:
+    permissions:
+      contents: read
+      statuses: read
     if: github.repository == 'vibhor1102/t3code'
     runs-on: ubuntu-24.04
     outputs:
       targets: ${{ steps.releases.outputs.targets }}
+      paused: ${{ steps.releases.outputs.paused }}
     steps:
       - name: Find unpublished upstream nightlies or next hotfix target
         id: releases
@@ -40,6 +45,18 @@ jobs:
           HOTFIX: ${{ github.event_name == 'workflow_dispatch' && inputs.hotfix }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$FORK_PATCH_BRANCH" --jq .object.sha)
+            blocked=$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status?per_page=100" \
+              | jq -r --arg context "$CONFLICT_CONTEXT" '.statuses[] | select(.context == $context and .state == "failure") | .target_url')
+            if [[ -n "$blocked" ]]; then
+              echo "Paused until $FORK_PATCH_BRANCH changes: $blocked" >> "$GITHUB_STEP_SUMMARY"
+              echo "paused=true" >> "$GITHUB_OUTPUT"
+              echo "targets=[]" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
             jq -s '[.[][] | select(.prerelease and (.draft | not)) | .tag_name]' > "$RUNNER_TEMP/published.json"
 
@@ -82,6 +99,8 @@ jobs:
     needs: discover
     if: needs.discover.outputs.targets != '[]'
     runs-on: ubuntu-24.04
+    outputs:
+      conflict: ${{ steps.replay.outputs.conflict }}
     timeout-minutes: 55
     permissions:
       contents: write
@@ -116,6 +135,7 @@ jobs:
             .env.example >> "$GITHUB_ENV"
 
       - name: Replay the fork commits onto the release
+        id: replay
         run: |
           set -euo pipefail
           git remote add fork "https://github.com/$GITHUB_REPOSITORY.git"
@@ -130,8 +150,19 @@ jobs:
           git merge-base --is-ancestor "$patch_base" "$patch_head"
           test -z "$(git rev-list --merges "$patch_base..$patch_head")"
           test "$patch_base" != "$patch_head"
-          git -c user.name="T3 Fork Nightly" -c user.email="actions@users.noreply.github.com" \
-            cherry-pick --empty=drop "$patch_base..$patch_head"
+          if ! git -c user.name="T3 Fork Nightly" -c user.email="actions@users.noreply.github.com" \
+            cherry-pick --empty=drop "$patch_base..$patch_head"; then
+            files=$(git diff --name-only --diff-filter=U)
+            if [[ -n "$files" ]]; then
+              echo "conflict=$patch_head" >> "$GITHUB_OUTPUT"
+              echo "::error title=Merge conflict::$FORK_PATCH_BRANCH conflicts with $UPSTREAM_RELEASE_TAG"
+              {
+                echo "### Merge conflict with $UPSTREAM_RELEASE_TAG"
+                sed 's/^/    /' <<< "$files"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 1
+          fi
           {
             echo "FORK_PATCH_BASE_RESOLVED=$patch_base"
             echo "FORK_PATCH_COMMIT=$patch_head"
@@ -251,10 +282,33 @@ jobs:
             "$RUNNER_TEMP/upstream-source.json" --clobber
           gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
 
+  conflict:
+    name: Merge conflict — resolve fork/patches
+    needs: build
+    if: ${{ failure() && needs.build.outputs.conflict != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Report the conflict and pause scheduled builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATCH_HEAD: ${{ needs.build.outputs.conflict }}
+          HOTFIX: ${{ inputs.hotfix }}
+        run: |
+          set -euo pipefail
+          echo "::error title=Merge conflict::Resolve fork/patches against upstream. See the build summary for files."
+          if [[ "$HOTFIX" != true ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$PATCH_HEAD" -f state=failure \
+              -f context="$CONFLICT_CONTEXT" -f description="Merge conflict: scheduled nightlies paused until fork/patches changes" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+          exit 1
+
   feed:
     name: Refresh the nightly update pointer
     needs: [discover, build]
-    if: ${{ !cancelled() && needs.discover.result == 'success' }}
+    if: ${{ !cancelled() && needs.discover.result == 'success' && needs.discover.outputs.paused != 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
