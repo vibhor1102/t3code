@@ -23,7 +23,7 @@ env:
   UPSTREAM_REPO: pingdotgg/t3code
   FIRST_PUBLISHED_AT: "2026-12-12T03:35:28Z"
   FORK_PATCH_BRANCH: fork/patches
-  FORK_PATCH_BASE: 59f7df5494f471b0fba3736fc6e430faba11d50c
+  FORK_PATCH_BASE: 96c6ba208955336e6b230b75474db45d8db8ac05
   NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$'
   FORK_NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+(\.[0-9]+)?$'
 
