@@ -23,7 +23,7 @@ env:
   UPSTREAM_REPO: pingdotgg/t3code
   FIRST_PUBLISHED_AT: "2026-12-12T03:35:28Z"
   FORK_PATCH_BRANCH: fork/patches
-  FORK_PATCH_BASE: 96c6ba208955336e6b230b75474db45d8db8ac05
+  FORK_PATCH_BASE: 9399eccfe4076de1f74151ce0f837a3a05ff8f28
   NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$'
   FORK_NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+(\.[0-9]+)?$'
 
@@ -154,12 +154,13 @@ jobs:
             cherry-pick --empty=drop "$patch_base..$patch_head"; then
             files=$(git diff --name-only --diff-filter=U)
             if [[ -n "$files" ]]; then
+              git cherry-pick --abort || true
               echo "conflict=$patch_head" >> "$GITHUB_OUTPUT"
-              echo "::error title=Merge conflict::$FORK_PATCH_BRANCH conflicts with $UPSTREAM_RELEASE_TAG"
               {
                 echo "### Merge conflict with $UPSTREAM_RELEASE_TAG"
                 sed 's/^/    /' <<< "$files"
               } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
             fi
             exit 1
           fi
@@ -169,11 +170,13 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Set up workspace dependencies
+        if: steps.replay.outputs.conflict == ''
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
 
       - name: Cache Electron download
+        if: steps.replay.outputs.conflict == ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron
@@ -182,6 +185,7 @@ jobs:
             electron-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Cache electron-builder
+        if: steps.replay.outputs.conflict == ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron-builder
@@ -190,12 +194,14 @@ jobs:
             electron-builder-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Set up Rust
+        if: steps.replay.outputs.conflict == ''
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
 
       - name: Cache Rust dependencies and native targets
+        if: steps.replay.outputs.conflict == ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -210,14 +216,17 @@ jobs:
             rust-nightly-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Linux build and smoke-test dependencies
+        if: steps.replay.outputs.conflict == ''
         run: |
           sudo apt-get update
           sudo apt-get install -y libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick xvfb python3-yaml
 
       - name: Package the AppImage
+        if: steps.replay.outputs.conflict == ''
         run: vp run dist:desktop:linux --build-version "${RELEASE_TAG#v}" --verbose
 
       - name: Smoke-test the AppImage and verify its update feed
+        if: steps.replay.outputs.conflict == ''
         run: |
           set -euo pipefail
           image=$(realpath release/T3-Code-Nightly-x86_64.AppImage)
@@ -254,6 +263,7 @@ jobs:
           PY
 
       - name: Publish the AppImage and the original upstream notes
+        if: steps.replay.outputs.conflict == ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -285,7 +295,7 @@ jobs:
   conflict:
     name: Merge conflict — resolve fork/patches
     needs: build
-    if: ${{ failure() && needs.build.outputs.conflict != '' }}
+    if: ${{ !cancelled() && needs.build.outputs.conflict != '' }}
     runs-on: ubuntu-24.04
     permissions:
       statuses: write
@@ -295,20 +305,39 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PATCH_HEAD: ${{ needs.build.outputs.conflict }}
           HOTFIX: ${{ inputs.hotfix }}
+          WEBHOOK_URL: ${{ secrets.T3_CONFLICT_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.T3_CONFLICT_WEBHOOK_SECRET }}
         run: |
           set -euo pipefail
-          echo "::error title=Merge conflict::Resolve fork/patches against upstream. See the build summary for files."
           if [[ "$HOTFIX" != true ]]; then
             gh api "repos/$GITHUB_REPOSITORY/statuses/$PATCH_HEAD" -f state=failure \
               -f context="$CONFLICT_CONTEXT" -f description="Merge conflict: scheduled nightlies paused until fork/patches changes" \
               -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           fi
+          if [[ -n "$WEBHOOK_URL" && -n "$WEBHOOK_SECRET" ]]; then
+            payload=$(jq -cn \
+              --arg runId "$GITHUB_RUN_ID" \
+              --arg runUrl "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              --arg patchHead "$PATCH_HEAD" \
+              --arg repository "$GITHUB_REPOSITORY" \
+              '{runId: $runId, runUrl: $runUrl, patchHead: $patchHead, repository: $repository}')
+            sig="sha256=$(printf '%s' "$payload" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | awk '{print $NF}')"
+            if curl -fsS -X POST "$WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -H "x-t3-signature: $sig" \
+              --data-binary "$payload" >/dev/null; then
+              echo "Conflict handed off to T3 Code webhook; suppressing GitHub failure notification." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::warning title=Webhook handoff failed::Falling back to GitHub failure notification."
+          fi
+          echo "::error title=Merge conflict::Resolve fork/patches against upstream. See the build summary for files."
           exit 1
 
   feed:
     name: Refresh the nightly update pointer
     needs: [discover, build]
-    if: ${{ !cancelled() && needs.discover.result == 'success' && needs.discover.outputs.paused != 'true' }}
+    if: ${{ !cancelled() && needs.discover.result == 'success' && needs.discover.outputs.paused != 'true' && needs.build.outputs.conflict == '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
