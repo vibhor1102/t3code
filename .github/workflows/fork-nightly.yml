@@ -21,9 +21,9 @@ permissions:
 env:
   CONFLICT_CONTEXT: fork/nightly-merge-conflict
   UPSTREAM_REPO: pingdotgg/t3code
-  FIRST_PUBLISHED_AT: "2026-12-24T00:05:24Z"
+  FIRST_PUBLISHED_AT: "2026-12-25T09:22:06Z"
   FORK_PATCH_BRANCH: fork/patches
-  FORK_PATCH_BASE: 62611089b92bf7d378cbec5692f8f6c2e58570e8
+  FORK_PATCH_BASE: b601fc05787820e078977df3fa6e1fd23e87f52e
   NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$'
   FORK_NIGHTLY_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+(\.[0-9]+)?$'
 
