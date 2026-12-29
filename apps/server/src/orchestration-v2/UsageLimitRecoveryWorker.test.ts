@@ -519,6 +519,71 @@ describe("UsageLimitRecoveryWorker post-wake network wait", () => {
       }).pipe(Effect.provide(layer));
     }),
   );
+
+  it.effect("still waits for network readiness when reset was hours ago (manual wake)", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      let ready = false;
+      const dispatched: Array<string> = [];
+      const pastResetAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs - 5 * HOUR_MS));
+      const candidate = {
+        ...failedThread(HOUR_MS, -6 * HOUR_MS),
+        latestRunModel: "gpt-5.4",
+        usageLimitResetAt: pastResetAt,
+        limitRecovery: {
+          runId: RunId.make("run:limited"),
+          resetAt: pastResetAt,
+          autoResume: true,
+          snooze: false,
+        },
+      };
+      const layer = Layer.effectDiscard(
+        Effect.gen(function* () {
+          const sweep = yield* UsageLimitRecoveryWorker.makeSweep(Effect.sync(() => ready));
+          const scheduler = yield* Scheduler.Scheduler;
+          yield* scheduler.register("usage-limit-recovery", sweep());
+        }),
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getLimitRecoveryWakeAt: () => Effect.succeed(nowMs),
+            }),
+            // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command.type);
+                }) as never,
+            }),
+            // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.empty,
+            }),
+            // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- fork test mocks worker boundary
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({
+                autoResumeLimitedThreads: true,
+                wakeOnUsageLimitReset: false,
+                snoozeLimitedThreads: false,
+              } as never),
+              streamChanges: Stream.never,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("5 seconds");
+        assert.deepEqual(dispatched, []);
+        ready = true;
+        yield* TestClock.adjust("5 seconds");
+        assert.deepEqual(dispatched, ["message.dispatch"]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
 });
 
 describe("UsageLimitRecoveryWorker early cliproxy quota restoration", () => {

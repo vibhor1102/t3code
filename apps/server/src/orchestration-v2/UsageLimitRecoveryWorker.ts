@@ -22,7 +22,6 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
-const POST_WAKE_NETWORK_WAIT_MS = 60_000;
 const EARLY_QUOTA_RESUME_FAIL_WINDOW_MS = 2 * 60_000;
 
 // Events that can make a thread a candidate or change its command; streaming items cannot.
@@ -161,21 +160,15 @@ export const makeSweep = Effect.fn("UsageLimitRecoveryWorker.makeSweep")(functio
         quotaRestored,
       );
       if (command === null) continue;
-      if (
-        command.type === "message.dispatch" &&
-        !command.usageLimitQuotaRestored &&
-        preferences.wakeOnUsageLimitReset
-      ) {
-        if (Number.isFinite(resetMs) && nowMs - resetMs < POST_WAKE_NETWORK_WAIT_MS) {
-          if (!checkedNetwork) {
-            checkedNetwork = true;
-            networkReady = yield* isNetworkReady;
-          }
-          if (!networkReady) {
-            // Keep re-checking on the next 5s scheduler tick until Wi-Fi settles after wake.
-            acted = true;
-            continue;
-          }
+      if (command.type === "message.dispatch" && !command.usageLimitQuotaRestored) {
+        if (!checkedNetwork) {
+          checkedNetwork = true;
+          networkReady = yield* isNetworkReady;
+        }
+        if (!networkReady) {
+          // Keep re-checking on the next 5s scheduler tick until Wi-Fi settles after wake.
+          acted = true;
+          continue;
         }
       }
       acted = true;
